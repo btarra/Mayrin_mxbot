@@ -22,7 +22,7 @@
 El repositorio incluye **dos versiones de firmware (`0.7.2`)** dentro de `Arduino IDE/`. Dentro de la carpeta de cada placa, el archivo `.ino` se encuentra en una subcarpeta con su mismo nombre exacto, junto a sus archivos `config.h` y `hivemq_ca.h`:
 
 1. **Heltec WiFi LoRa 32 V2** (`Mayrin_Heltec/`): versión con adquisición analógica (`heltec_gpio32_adc`), conectividad Wi-Fi/MQTT TLS y soporte para la pantalla OLED integrada (`128×64`, 6 tópicos MQTT incluyendo entrada/respuesta OLED).
-2. **ESP32-WROOM-32 DEVKIT V1** (`Mayrin_VROOM/`): versión adaptada para la placa estándar ESP32-WROOM-32 sin pantalla OLED (`esp32_gpio32_adc`, 4 tópicos MQTT compatibles por defecto con `Python/.env`). Incorpora un indicador de estado no bloqueante en el **LED azul integrado (`GPIO2`)**:
+2. **ESP32-WROOM-32 DEVKIT V1** (`Mayrin_WROOM/`): versión adaptada para la placa estándar ESP32-WROOM-32 sin pantalla OLED (`esp32_gpio32_adc`, 4 tópicos MQTT compatibles por defecto con `Python/.env`). Incorpora un indicador de estado no bloqueante en el **LED azul integrado (`GPIO2`)**:
    - **Apagado:** Wi-Fi desconectado.
    - **Parpadeo lento:** Wi-Fi conectado, esperando sincronización NTP o conexión MQTT.
    - **Encendido fijo:** Wi-Fi y MQTT conectados correctamente.
@@ -163,7 +163,7 @@ python main.py
 
 Instala primero el paquete de tarjetas **esp32** (*Espressif Systems*) desde el **Gestor de Tarjetas** y luego las librerías correspondientes desde el **Gestor de Librerías** de Arduino IDE:
 
-**Comunes a ambas placas (`Mayrin_Heltec` y `Mayrin_VROOM`):**
+**Comunes a ambas placas (`Mayrin_Heltec` y `Mayrin_WROOM`):**
 - `PubSubClient` (`PubSubClient.h`)
 - `ArduinoJson` (`ArduinoJson.h`, versión 6)
 
@@ -180,24 +180,24 @@ Instala primero el paquete de tarjetas **esp32** (*Espressif Systems*) desde el 
 - `Wire.h` *(solo en `Mayrin_Heltec`)*
 - Cabeceras estándar del entorno ESP32/C (`time.h`, `stdlib.h`, `string.h`, `esp_system.h`)
 
-> **Nota de cambios en Firmware `0.7.2`:** ya no se utilizan `WiFiClient.h` ni `HTTPClient.h`, pues se eliminaron las consultas HTTP salientes hacia Mayrin Core. Asimismo, `Mayrin_VROOM` no requiere librerías OLED ni I2C.
+> **Nota de cambios en Firmware `0.7.2`:** ya no se utilizan `WiFiClient.h` ni `HTTPClient.h`, pues se eliminaron las consultas HTTP salientes hacia Mayrin Core. Asimismo, `Mayrin_WROOM` no requiere librerías OLED ni I2C.
 
 ### Archivos del sketch (`*.ino`, `config.h` y `hivemq_ca.h`)
 
-Dentro de cada referencia de placa (`Arduino IDE/Mayrin_Heltec/` y `Arduino IDE/Mayrin_VROOM/`), el archivo `.ino` está organizado dentro de una subcarpeta con su mismo nombre (`Mayrin_Heltec/Mayrin_Heltec.ino` y `Mayrin_VROOM/Mayrin_VROOM.ino`), mientras que `config.h` y `hivemq_ca.h` se encuentran en la carpeta padre de la placa:
+Dentro de cada referencia de placa (`Arduino IDE/Mayrin_Heltec/` y `Arduino IDE/Mayrin_WROOM/`), el archivo `.ino` está organizado dentro de una subcarpeta con su mismo nombre (`Mayrin_Heltec/Mayrin_Heltec.ino` y `Mayrin_WROOM/Mayrin_WROOM.ino`), mientras que `config.h` y `hivemq_ca.h` se encuentran en la carpeta padre de la placa:
 
 1. **Archivo `.ino`:** lógica fija del firmware (`0.7.2`). No necesita editarse al cambiar de red o añadir más agentes.
 2. **`config.h`:** plantilla de configuración donde colocas tus credenciales locales de Wi-Fi, `DEVICE_ID`, `SUFIJO_INSTANCIA` y tópicos MQTT. No subas tus contraseñas reales a repositorios públicos.
-3. **`hivemq_ca.h`:** certificado raíz público (CA) para validar la conexión TLS con `broker.hivemq.com:8883`. Es exactamente el mismo archivo para `Mayrin_Heltec` y `Mayrin_VROOM` (no contiene contraseñas ni claves privadas).
+3. **`hivemq_ca.h`:** certificado raíz público (CA) para validar la conexión TLS con `broker.hivemq.com:8883`. Es exactamente el mismo archivo para `Mayrin_Heltec` y `Mayrin_WROOM` (no contiene contraseñas ni claves privadas).
 
-> **Importante antes de compilar en Arduino IDE:** copia o mueve `config.h` y `hivemq_ca.h` dentro de la subcarpeta que contiene el archivo `.ino` (`Mayrin_Heltec/Mayrin_Heltec/` o `Mayrin_VROOM/Mayrin_VROOM/`). Arduino IDE exige que las cabeceras locales estén en la misma carpeta del `.ino` para cargarlas automáticamente como pestañas y compilar sin error `No such file or directory`.
+> **Importante antes de compilar en Arduino IDE:** copia o mueve `config.h` y `hivemq_ca.h` dentro de la subcarpeta que contiene el archivo `.ino` (`Mayrin_Heltec/Mayrin_Heltec/` o `Mayrin_WROOM/Mayrin_WROOM/`). Arduino IDE exige que las cabeceras locales estén en la misma carpeta del `.ino` para cargarlas automáticamente como pestañas y compilar sin error `No such file or directory`.
 
 ### Pasos de configuración y carga
 
 1. Entra a la carpeta correspondiente a tu placa dentro de `Arduino IDE/`:
    - `Arduino IDE/Mayrin_Heltec/` para **Heltec WiFi LoRa 32 V2**.
-   - `Arduino IDE/Mayrin_VROOM/` para **ESP32-WROOM-32 DEVKIT V1** (seleccionar placa **DOIT ESP32 DEVKIT V1** en Arduino IDE).
-2. Copia o mueve `config.h` y `hivemq_ca.h` al interior de la subcarpeta homónima del `.ino` (`Mayrin_Heltec/` o `Mayrin_VROOM/`).
+   - `Arduino IDE/Mayrin_WROOM/` para **ESP32-WROOM-32 DEVKIT V1** (seleccionar placa **DOIT ESP32 DEVKIT V1** en Arduino IDE).
+2. Copia o mueve `config.h` y `hivemq_ca.h` al interior de la subcarpeta homónima del `.ino` (`Mayrin_Heltec/` o `Mayrin_WROOM/`).
 3. Edita `config.h` con los parámetros de tu entorno:
    - **Siempre obligatorio:** `WIFI_SSID` y `WIFI_PASSWORD` (evitar redes institucionales que bloqueen el puerto `8883`).
    - **Emparejamiento con Python:** verifica que `DEVICE_ID` coincida exactamente con `DEVICE_ID` en `Python/.env` (ej. `"mayrin_heltec_01"` o `"mayrin_esp32_01"`).
@@ -241,8 +241,8 @@ Esta sección describe el propósito técnico de cada componente del repositorio
 | Carpeta / Archivo | Función dentro del sistema |
 | :--- | :--- |
 | **`Mayrin_Heltec/Mayrin_Heltec/Mayrin_Heltec.ino`** | Firmware `0.7.2` para **Heltec WiFi LoRa 32 V2**, alojado en su subcarpeta homónima. Adquiere lecturas analógicas en `GPIO32` (`heltec_gpio32_adc`), clasifica presencia/desconexión respecto a la referencia de 142 mV, se comunica 100% por MQTT + TLS, expone diagnóstico HTTP local y despliega estado y mensajes en la pantalla OLED integrada. |
-| **`Mayrin_VROOM/Mayrin_VROOM/Mayrin_VROOM.ino`** | Firmware `0.7.2` para **ESP32-WROOM-32 DEVKIT V1**, alojado en su subcarpeta homónima. Implementa la adquisición en `GPIO32` (`esp32_gpio32_adc`), clasificación de estado de canal, diagnóstico HTTP local y comunicación 100% MQTT + TLS sin controlador OLED, usando el LED integrado (`GPIO2`) como indicador de estado. |
-| **`config.h`** | Plantilla pública de configuración (ubicada en `Mayrin_Heltec/` y `Mayrin_VROOM/`; debe copiarse junto al `.ino` antes de compilar) que centraliza Wi-Fi, `SUFIJO_INSTANCIA`, `DEVICE_ID`, `MDNS_HOST`, `MQTT_CLIENT_ID` y los tópicos MQTT para mantener el `.ino` sin cambios. |
+| **`Mayrin_WROOM/Mayrin_WROOM/Mayrin_WROOM.ino`** | Firmware `0.7.2` para **ESP32-WROOM-32 DEVKIT V1**, alojado en su subcarpeta homónima. Implementa la adquisición en `GPIO32` (`esp32_gpio32_adc`), clasificación de estado de canal, diagnóstico HTTP local y comunicación 100% MQTT + TLS sin controlador OLED, usando el LED integrado (`GPIO2`) como indicador de estado. |
+| **`config.h`** | Plantilla pública de configuración (ubicada en `Mayrin_Heltec/` y `Mayrin_WROOM/`; debe copiarse junto al `.ino` antes de compilar) que centraliza Wi-Fi, `SUFIJO_INSTANCIA`, `DEVICE_ID`, `MDNS_HOST`, `MQTT_CLIENT_ID` y los tópicos MQTT para mantener el `.ino` sin cambios. |
 | **`hivemq_ca.h`** | Certificado raíz público (CA) compartido por ambas placas (debe colocarse junto al `.ino` antes de compilar) para validar la conexión cifrada TLS con HiveMQ en el puerto `8883`. |
 
 ---
