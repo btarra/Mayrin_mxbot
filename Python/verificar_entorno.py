@@ -52,7 +52,6 @@ def contiene_marcador(valor: str) -> bool:
 
 
 def verificar_dependencias(errores: list[str]) -> None:
-    # (nombre_en_requirements, nombre_modulo_python)
     paquetes = [
         ("google-genai", "google.genai"),
         ("python-telegram-bot", "telegram"),
@@ -81,8 +80,7 @@ def verificar_mqtt_y_topicos(
     env: dict[str, str],
     errores: list[str],
     avisos: list[str],
-    info: list[str],
-) -> dict[str, str]:
+) -> tuple[bool, str, dict[str, str]]:
     mqtt_enabled = env.get("MQTT_ENABLED", "true").lower() in (
         "1",
         "true",
@@ -94,7 +92,7 @@ def verificar_mqtt_y_topicos(
         avisos.append(
             "MQTT_ENABLED esta desactivado; se omite la validacion de topicos MQTT."
         )
-        return {}
+        return False, "", {}
 
     sufijo_raw = env.get("MQTT_SUFIJO_INSTANCIA", "").strip()
     sufijo_norm = ""
@@ -117,37 +115,17 @@ def verificar_mqtt_y_topicos(
         else:
             sufijo_norm = normalizar_sufijo_instancia(sufijo_raw)
 
-    if sufijo_norm:
-        info.append(
-            f"MQTT_SUFIJO_INSTANCIA activo: '{sufijo_norm}'. "
-            "Asegurate de configurar exactamente este mismo sufijo en el firmware (.ino) "
-            "y usar MQTT_CLIENT_ID, DEVICE_ID y TELEGRAM_TOKEN unicos por estacion."
-        )
-    elif not any(e.startswith("MQTT_SUFIJO_INSTANCIA:") for e in errores):
-        info.append(
-            "MQTT_SUFIJO_INSTANCIA esta vacio: esta configuracion es correcta si "
-            "usaras un UNICO agente Mayrin con los topicos base. "
-            "Si vas a ejecutar VARIOS agentes simultaneamente en el mismo broker MQTT, "
-            "asigna un sufijo en MQTT_SUFIJO_INSTANCIA (ej. '/1', '2' o 'nuevo'), "
-            "coloca exactamente ese mismo sufijo en el firmware (.ino) y asigna "
-            "MQTT_CLIENT_ID, DEVICE_ID y TELEGRAM_TOKEN distintos en cada instancia."
-        )
-
     topicos_resueltos: dict[str, str] = {}
     topicos_vistos: dict[str, str] = {}
 
     for var_env, alias in TOPICOS_MQTT_OBLIGATORIOS:
         valor = env.get(var_env, "").strip()
         if not valor:
-            errores.append(
-                f"{var_env}: falta definir este topico en .env."
-            )
+            errores.append(f"{var_env}: falta definir este topico en .env.")
             continue
 
         if contiene_marcador(valor):
-            errores.append(
-                f"{var_env}: sigue con un marcador de ejemplo ({valor})."
-            )
+            errores.append(f"{var_env}: sigue con un marcador de ejemplo ({valor}).")
             continue
 
         if any(c in valor for c in ("+", "#", "\x00")) or re.search(r"\s", valor):
@@ -175,19 +153,39 @@ def verificar_mqtt_y_topicos(
         topicos_vistos[topico_final] = var_env
         topicos_resueltos[alias] = topico_final
 
-    return topicos_resueltos
+    return True, sufijo_norm, topicos_resueltos
+
+
+def imprimir_resumen_mqtt(sufijo_norm: str, topicos_resueltos: dict[str, str]) -> None:
+    print("\n--- Configuracion MQTT ---")
+    if sufijo_norm:
+        print(f"Modo de instancia : Multi-agente (sufijo '{sufijo_norm}')")
+        print("Nota              : Usa este mismo sufijo en el .ino y credenciales")
+        print("                    unicas (MQTT_CLIENT_ID, DEVICE_ID, TELEGRAM_TOKEN).")
+    else:
+        print("Modo de instancia : Agente unico (MQTT_SUFIJO_INSTANCIA vacio)")
+        print("Nota              : Vacio = 1 agente con topicos base. Si usas varios")
+        print("                    agentes en el mismo broker, pon un sufijo (ej. /1 o")
+        print("                    nuevo) aqui y en el .ino, con IDs/tokens propios.")
+
+    if topicos_resueltos:
+        print("\nTopicos activos (deben coincidir con el firmware .ino):")
+        ancho = max(len(alias) for alias in topicos_resueltos)
+        for alias, topico in topicos_resueltos.items():
+            print(f"  {alias:<{ancho}} -> {topico}")
 
 
 def main() -> int:
     errores: list[str] = []
     avisos: list[str] = []
-    info: list[str] = []
+
+    print("=== Verificacion de entorno Mayrin ===")
 
     verificar_dependencias(errores)
 
     ruta_env = Path(".env")
     if not ruta_env.exists():
-        print("[ERROR] No se encontro el archivo .env en la carpeta actual.")
+        print("\n[ERROR] No se encontro el archivo .env en la carpeta actual.")
         print("        Crea uno a partir de la plantilla y completa tus datos.")
         return 1
 
@@ -259,30 +257,28 @@ def main() -> int:
                 f"DEVICE_TOKEN: tiene {len(device_token)} caracteres; se requieren minimo 32."
             )
 
-    topicos_resueltos = verificar_mqtt_y_topicos(env, errores, avisos, info)
+    mqtt_activo, sufijo_norm, topicos_resueltos = verificar_mqtt_y_topicos(
+        env, errores, avisos
+    )
 
-    for msg in info:
-        print(f"[INFO] {msg}")
-
-    if topicos_resueltos:
-        print("[INFO] Topicos MQTT activos (deben coincidir con el firmware .ino):")
-        for alias, topico in topicos_resueltos.items():
-            print(f"       - {alias}: {topico}")
-
-    for av in avisos:
-        print(f"[AVISO] {av}")
+    if avisos:
+        print("\n--- Avisos ---")
+        for av in avisos:
+            print(f"  [!] {av}")
 
     if errores:
-        print(
-            "\nConfiguracion incompleta o con problemas. Revisa lo siguiente antes de iniciar Mayrin:"
-        )
+        print("\n--- Pendientes por corregir en .env ---")
         for err in errores:
-            print(f"  - {err}")
+            print(f"  [X] {err}")
+        if mqtt_activo and topicos_resueltos:
+            imprimir_resumen_mqtt(sufijo_norm, topicos_resueltos)
+        print("\n[FALLO] Completa los puntos marcados con [X] antes de iniciar Mayrin.")
         return 1
 
-    print(
-        "\n[OK] Dependencias, topicos MQTT y configuracion .env listos para iniciar Mayrin."
-    )
+    if mqtt_activo:
+        imprimir_resumen_mqtt(sufijo_norm, topicos_resueltos)
+
+    print("\n[OK] Dependencias, topicos MQTT y configuracion .env listos para iniciar Mayrin.")
     return 0
 
 
