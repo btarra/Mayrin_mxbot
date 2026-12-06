@@ -160,19 +160,63 @@ def imprimir_resumen_mqtt(sufijo_norm: str, topicos_resueltos: dict[str, str]) -
     print("\n--- Configuracion MQTT ---")
     if sufijo_norm:
         print(f"Modo de instancia : Multi-agente (sufijo '{sufijo_norm}')")
-        print("Nota              : Usa este mismo sufijo en el .ino y credenciales")
-        print("                    unicas (MQTT_CLIENT_ID, DEVICE_ID, TELEGRAM_TOKEN).")
+        print("Nota              : Usa este mismo sufijo en config.h de la ESP32 y")
+        print("                    credenciales unicas por estacion.")
     else:
         print("Modo de instancia : Agente unico (MQTT_SUFIJO_INSTANCIA vacio)")
         print("Nota              : Vacio = 1 agente con topicos base. Si usas varios")
         print("                    agentes en el mismo broker, pon un sufijo (ej. /1 o")
-        print("                    nuevo) aqui y en el .ino, con IDs/tokens propios.")
+        print("                    /nuevo) aqui y en config.h, con IDs/tokens propios.")
 
     if topicos_resueltos:
-        print("\nTopicos activos (deben coincidir con el firmware .ino):")
+        print("\nTopicos activos (deben coincidir con config.h de la ESP32):")
         ancho = max(len(alias) for alias in topicos_resueltos)
         for alias, topico in topicos_resueltos.items():
             print(f"  {alias:<{ancho}} -> {topico}")
+
+
+def imprimir_datos_futuros_procesos(
+    env: dict[str, str], sufijo_norm: str
+) -> None:
+    mqtt_host = env.get("MQTT_HOST", "broker.hivemq.com").strip() or "broker.hivemq.com"
+    mqtt_port = env.get("MQTT_PORT", "8883").strip() or "8883"
+    mqtt_client_id = env.get("MQTT_CLIENT_ID", "").strip()
+    device_id = env.get("DEVICE_ID", "mayrin_heltec_01").strip() or "mayrin_heltec_01"
+    default_channel = (
+        env.get("DEFAULT_CHANNEL_ID", "heltec_gpio32_adc").strip()
+        or "heltec_gpio32_adc"
+    )
+    sufijo_cpp = f'"{sufijo_norm}"' if sufijo_norm else '""'
+
+    print("\n--- Datos para anotar (config.h / .ino y futuros procesos) ---")
+    print("Deben COINCIDIR exactamente en config.h de la ESP32:")
+    print(f"  SUFIJO_INSTANCIA  -> {sufijo_cpp}")
+    print(f'  DEVICE_ID         -> "{device_id}"')
+    print(f'  MQTT_HOST         -> "{mqtt_host}"')
+    print(f"  MQTT_PORT         -> {mqtt_port}")
+
+    print("\nReferencias importantes para futuras configuraciones:")
+    if mqtt_client_id and not contiene_marcador(mqtt_client_id):
+        print(
+            f'  MQTT_CLIENT_ID    -> "{mqtt_client_id}" '
+            "(solo Python; usa uno DISTINTO en config.h)"
+        )
+    else:
+        print(
+            "  MQTT_CLIENT_ID    -> (pendiente en .env; usa uno DISTINTO en config.h)"
+        )
+    print(
+        f"  Canal esperado    -> {default_channel} "
+        "(Heltec: heltec_gpio32_adc | DevKit V1: esp32_gpio32_adc)"
+    )
+    print(
+        "  Solo en config.h  -> WIFI_SSID, WIFI_PASSWORD y MDNS_HOST "
+        "(unico por placa en la misma red)"
+    )
+    print(
+        "  Firmware 0.7.2    -> No requiere anotar ni configurar CORE_HOST, "
+        "CORE_PORT ni DEVICE_TOKEN en la ESP32."
+    )
 
 
 def main() -> int:
@@ -208,17 +252,20 @@ def main() -> int:
     if token_tg and not contiene_marcador(token_tg):
         if not re.fullmatch(r"\d{6,12}:[A-Za-z0-9_-]{20,}", token_tg):
             avisos.append(
-                "TELEGRAM_TOKEN: el formato no parece un token estandar de @BotFather."
+                "TELEGRAM_TOKEN: el formato no parece un token estandar de @BotFather "
+                "(si confirmas que el token funciona, puedes omitir este aviso)."
             )
 
     gemini_key = env.get("GEMINI_API_KEY", "")
     if (
         gemini_key
         and not contiene_marcador(gemini_key)
-        and not gemini_key.startswith("AIza")
+        and not gemini_key.startswith(("AIza", "AQ."))
     ):
         avisos.append(
-            "GEMINI_API_KEY: no comienza con 'AIza'; verifica que sea una clave valida de Google AI Studio."
+            "GEMINI_API_KEY: no comienza con 'AIza' ni con 'AQ.'; verifica que sea "
+            "una clave valida de Google AI Studio (si es correcta y se trata de un "
+            "falso aviso por cambio de formato, puedes omitirlo)."
         )
 
     admin_id = env.get("ADMIN_ID", "")
@@ -262,7 +309,7 @@ def main() -> int:
     )
 
     if avisos:
-        print("\n--- Avisos ---")
+        print("\n--- Avisos (no bloquean el arranque; omitir si el dato es correcto) ---")
         for av in avisos:
             print(f"  [!] {av}")
 
@@ -272,11 +319,13 @@ def main() -> int:
             print(f"  [X] {err}")
         if mqtt_activo and topicos_resueltos:
             imprimir_resumen_mqtt(sufijo_norm, topicos_resueltos)
+            imprimir_datos_futuros_procesos(env, sufijo_norm)
         print("\n[FALLO] Completa los puntos marcados con [X] antes de iniciar Mayrin.")
         return 1
 
     if mqtt_activo:
         imprimir_resumen_mqtt(sufijo_norm, topicos_resueltos)
+        imprimir_datos_futuros_procesos(env, sufijo_norm)
 
     print("\n[OK] Dependencias, topicos MQTT y configuracion .env listos para iniciar Mayrin.")
     return 0
