@@ -26,7 +26,7 @@ El repositorio incluye **dos versiones de firmware** en la carpeta `Arduino IDE/
 ### Especificación eléctrica del canal estándar
 
 - **Pin estándar de adquisición:** `GPIO32` (entrada analógica ADC).
-- **Referencia de sensor desconectado:** el montaje utiliza una resistencia de **42 kΩ** para mantener un voltaje constante de **142 mV**, el cual funciona como referencia eléctrica para identificar cuando no hay un sensor conectado al canal.
+- **Referencia de sensor desconectado:** el montaje utiliza una resistencia **pulldown** (conectada a tierra / `GND`) de **42 kΩ** para mantener un voltaje constante de **142 mV**, el cual funciona como referencia eléctrica para identificar cuando no hay un sensor conectado al canal.
 
 ---
 
@@ -172,7 +172,7 @@ Antes de compilar y cargar el firmware en la ESP32, asegúrate de instalar el pa
    - Credenciales de red Wi-Fi (SSID y contraseña).
    - Identificador del dispositivo (`DEVICE_ID`, debe coincidir con `Python/.env`) y token de autenticación (`DEVICE_TOKEN`) si aplica.
    - Dirección IP o URL del servidor donde corre el backend Python y parámetros del bróker MQTT si utilizas uno privado.
-   - Pin/canal ADC y referencia de desconexión solo en caso de modificar el montaje físico estándar (`GPIO32` con resistencia de **42 kΩ** para una referencia constante de **142 mV**).
+   - Pin/canal ADC y referencia de desconexión solo en caso de modificar el montaje físico estándar (`GPIO32` con resistencia **pulldown** a tierra de **42 kΩ** para una referencia constante de **142 mV**).
 3. Mantén intactos los tópicos MQTT y la estructura de los mensajes JSON para garantizar la compatibilidad con el backend Python.
 4. Selecciona la placa y el puerto COM/serial correspondiente y carga el programa.
 
@@ -218,3 +218,4 @@ Esta sección describe el propósito técnico de cada componente del repositorio
 
 - **Autor:** Bryan Manuel Tarra Hernández (`btarra833@uan.edu.co`)
 - **Licencia:** Este proyecto se distribuye bajo la licencia **MIT**. Consulta el archivo [`LICENSE`](LICENSE) para más detalles.
+````[cite: 1]
