@@ -3,78 +3,86 @@
 
 #include <stdint.h>
 
-// =====================================================
-// WIFI
-// =====================================================
+// =========================================================================
+// GUÍA RÁPIDA DE CONFIGURACIÓN — ¿QUÉ CAMBIAR SEGÚN TU ESCENARIO?
+// =========================================================================
+// Nota: Toda la comunicación con Mayrin Core viaja por MQTT en la nube,
+// por lo que NO necesitas configurar IPs locales ni DEVICE_TOKEN aquí.
+//
+// 1. SIEMPRE OBLIGATORIO (1 solo agente o varios):
+//    - WIFI_SSID / WIFI_PASSWORD : Tu red Wi-Fi (evitar redes institucionales
+//                                  que bloquean el puerto MQTT 8883).
+//
+// 2. SOLO SI USAS VARIOS AGENTES SIMULTÁNEOS (mismo bróker o misma red):
+//    - SUFIJO_INSTANCIA          : Asigna "/1", "/2", "/nuevo", etc. Debe
+//                                  coincidir EXACTO con MQTT_SUFIJO_INSTANCIA
+//                                  en Python/.env. Actualiza automáticamente
+//                                  MQTT_CLIENT_ID y los 6 tópicos MQTT.
+//    - MDNS_HOST                 : Usa un nombre distinto por placa si están
+//                                  en la misma red Wi-Fi (ej. "mayrin-heltec-2").
+//    - DEVICE_ID                 : Recomendado usar uno único por placa
+//                                  (ej. "mayrin_heltec_02") y poner el mismo
+//                                  en Python/.env.
+//
+// 3. REGLA CLAVE DE MQTT_CLIENT_ID:
+//    - Debe ser ÚNICO por cada conexión activa al bróker.
+//    - NUNCA pongas el mismo MQTT_CLIENT_ID en esta placa y en Python/.env,
+//      ni el mismo en dos placas a la vez (el bróker las desconectará en bucle).
+//    - Al editar SUFIJO_INSTANCIA, este ID cambia solo.
+//
+// 4. NORMALMENTE NO SE TOCA (valores por defecto / avanzado):
+//    - DEVICE_NAME, HTTP_PORT (80).
+//    - MQTT_HOST, MQTT_PORT y las rutas base de los 6 tópicos (editar solo si
+//      usas bróker privado o tópicos propios, manteniendo coincidencia con .env).
+// =========================================================================
 
-const char* WIFI_SSID = "TU_RED_WIFI"; //No usar redes institucionales ya que pueden impedir el uso de MQTT
+
+// =========================================================================
+// 1. CONFIGURACIÓN OBLIGATORIA (EDITAR SIEMPRE)
+// =========================================================================
+
+// --- Red Wi-Fi ---
+// No usar redes institucionales, ya que suelen bloquear tráfico MQTT (puerto 8883).
+const char* WIFI_SSID     = "TU_RED_WIFI";
 const char* WIFI_PASSWORD = "TU_CONTRASENA_WIFI";
 
-// =====================================================
-// IDENTIDAD DEL DISPOSITIVO
-// =====================================================
 
-// Debe coincidir exactamente con DEVICE_ID en Python/.env.
-const char* DEVICE_ID = "mayrin_heltec_01";
+// =========================================================================
+// 2. INSTANCIA E IDENTIDAD (EDITAR SOLO PARA MÚLTIPLES AGENTES)
+// =========================================================================
+
+// Sufijo de aislamiento para múltiples agentes en el mismo bróker MQTT:
+// - Un solo agente  : dejar vacío "" (igual que MQTT_SUFIJO_INSTANCIA= en .env).
+// - Varios agentes  : usar barra inicial, ej. "/1", "/2" o "/nuevo"
+//                     (debe coincidir exactamente con MQTT_SUFIJO_INSTANCIA).
+#define SUFIJO_INSTANCIA ""
+
+// Identidad del hardware: DEVICE_ID debe coincidir exactamente con Python/.env.
+const char* DEVICE_ID   = "mayrin_heltec_01";
 const char* DEVICE_NAME = "Mayrin Heltec";
 
 // Nombre mDNS en la red local (accesible como <MDNS_HOST>.local).
-// Si hay varias placas en la misma red Wi-Fi, usa un nombre distinto por placa.
+// Si conectas varias placas a la misma red Wi-Fi, usa un nombre único por placa.
 const char* MDNS_HOST = "mayrin-heltec";
 
-// =====================================================
-// AUTENTICACIÓN DEL DISPOSITIVO
-// =====================================================
 
-// Debe coincidir exactamente con DEVICE_TOKEN en Python/.env
-// (mínimo 32 caracteres cuando DEVICES_ENABLED=true).
-const char* DEVICE_TOKEN = "REEMPLAZA_CON_UN_TOKEN_SEGURO_DE_32_CARACTERES";
+// =========================================================================
+// 3. CONFIGURACIÓN AVANZADA (PUERTO LOCAL, BRÓKER Y TÓPICOS MQTT)
+// =========================================================================
+// Por defecto no requiere cambios. Si modificas algo aquí, asegúrate de que
+// coincida con Python/.env (excepto MQTT_CLIENT_ID, que debe ser distinto).
 
-// =====================================================
-// MAYRIN CORE
-// =====================================================
-
-// Dirección IPv4 LOCAL del PC o Raspberry Pi donde corre Mayrin Core.
-// No colocar 127.0.0.1 ni 0.0.0.0.
-const char* CORE_HOST = "192.168.1.100";
-const uint16_t CORE_PORT = 8000;
-
-// =====================================================
-// SERVIDOR HTTP LOCAL DE LA HELTEC
-// =====================================================
-
+// --- Servidor HTTP local de diagnóstico de la Heltec ---
 const uint16_t HTTP_PORT = 80;
 
-// =====================================================
-// CONFIGURACIÓN MQTT Y TÓPICOS
-// =====================================================
-// IMPORTANTE:
-// 1. MQTT_HOST, MQTT_PORT, SUFIJO_INSTANCIA y los 6 tópicos DEBEN
-//    concordar exactamente con Python/.env
-//    (MQTT_HOST, MQTT_PORT, MQTT_SUFIJO_INSTANCIA y MQTT_TOPIC_*).
-// 2. MQTT_CLIENT_ID debe ser ÚNICO por cada cliente conectado al bróker:
-//    NO pongas el mismo MQTT_CLIENT_ID que en Python/.env ni el mismo en
-//    dos placas simultáneas, o el bróker las desconectará en bucle.
-//
-// - Un solo agente Mayrin:
-//     Deja SUFIJO_INSTANCIA vacío ("") para usar los tópicos base.
-//     En Python/.env deja MQTT_SUFIJO_INSTANCIA= vacío.
-//
-// - Varios agentes simultáneos en el mismo bróker MQTT:
-//     Asigna un sufijo con barra inicial en SUFIJO_INSTANCIA, por
-//     ejemplo "/1", "/2" o "/nuevo" (debe coincidir exactamente
-//     con MQTT_SUFIJO_INSTANCIA en Python/.env).
-
-#define SUFIJO_INSTANCIA "" // Asignar el sufijo aquí (ej. "/1", "/2")
-
-const char* MQTT_HOST = "broker.hivemq.com";
+// --- Bróker MQTT ---
+const char*    MQTT_HOST = "broker.hivemq.com";
 const uint16_t MQTT_PORT = 8883;
 
-// ID único de esta placa en el bróker (distinto al MQTT_CLIENT_ID de Python/.env).
-// Al concatenar SUFIJO_INSTANCIA cambia automáticamente en despliegues múltiples.
+// ID único de esta placa ante el bróker (DISTINTO al MQTT_CLIENT_ID de Python/.env).
 const char* MQTT_CLIENT_ID = "mayrin_heltec_01_oled" SUFIJO_INSTANCIA;
 
-// Tópicos de sensores y dispositivo (concordar con Python/.env):
+// --- Tópicos de sensores y dispositivo (concordar con Python/.env) ---
 // -> MQTT_TOPIC_TELEMETRIA
 const char* TOPICO_ENTRADAS_ANALOGICAS =
     "mayrin/sensores/heltec/analogicas" SUFIJO_INSTANCIA;
@@ -91,7 +99,7 @@ const char* TOPICO_EVENTOS_SENSOR =
 const char* TOPICO_ESTADO_DISPOSITIVO =
     "mayrin/dispositivos/heltec/estado" SUFIJO_INSTANCIA;
 
-// Tópicos de pantalla OLED (concordar con Python/.env):
+// --- Tópicos de pantalla OLED (concordar con Python/.env) ---
 // -> MQTT_TOPIC_OLED_ENTRADA
 const char* TOPICO_TELEGRAM =
     "mayrin/heltec/telegram/entrada" SUFIJO_INSTANCIA;
