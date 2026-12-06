@@ -14,11 +14,25 @@ import paho.mqtt.client as mqtt
 
 class MQTTManager:
 
-    # Tópicos predeterminados utilizados por el firmware Heltec.
-    TOPICO_TELEMETRIA_HELTEC = "mayrin/sensores/heltec/analogicas"
-    TOPICO_ESTADO_SENSOR_HELTEC = "mayrin/sensores/heltec/estado"
-    TOPICO_EVENTOS_SENSOR_HELTEC = "mayrin/sensores/heltec/eventos"
-    TOPICO_ESTADO_DISPOSITIVO_HELTEC = "mayrin/dispositivos/heltec/estado"
+    # [OPCIONAL] En caso de que se use más de un agente simultáneamente,
+    # cambiar el sufijo por otro número, ejemplo "/1", "/2" o "/3" según corresponda
+    # (debe coincidir exactamente con el sufijo configurado en el firmware .ino).
+    # Si solo se usa un agente, dejar vacío ("") para usar los tópicos base sin sufijo.
+    SUFIJO_INSTANCIA = ""   #Aquí colocar el "/1, "/2" o "/3" (u otra cosaa) según corresponda, y que coincida con el firmware .ino
+
+    _SUFIJO_NORMALIZADO = (
+        f"/{str(SUFIJO_INSTANCIA).strip().strip('/')}"
+        if str(SUFIJO_INSTANCIA).strip().strip("/")
+        else ""
+    )
+
+    # Tópicos predeterminados utilizados por el firmware Heltec / ESP32.
+    # Cualquier cambio en SUFIJO_INSTANCIA o en estos tópicos se refleja
+    # automáticamente en las suscripciones y en la clasificación de mensajes.
+    TOPICO_TELEMETRIA_HELTEC = f"mayrin/sensores/heltec/analogicas{_SUFIJO_NORMALIZADO}"
+    TOPICO_ESTADO_SENSOR_HELTEC = f"mayrin/sensores/heltec/estado{_SUFIJO_NORMALIZADO}"
+    TOPICO_EVENTOS_SENSOR_HELTEC = f"mayrin/sensores/heltec/eventos{_SUFIJO_NORMALIZADO}"
+    TOPICO_ESTADO_DISPOSITIVO_HELTEC = f"mayrin/dispositivos/heltec/estado{_SUFIJO_NORMALIZADO}"
 
     IDENTIFICADORES_CANAL_GENERICOS = {
         "entrada_adc",
@@ -29,6 +43,29 @@ class MQTTManager:
         "adc",
         "gpio",
     }
+
+    @staticmethod
+    def _normalizar_sufijo_instancia(sufijo):
+        """Normaliza un sufijo opcional de instancia al formato '/<sufijo>' o ''."""
+        if sufijo is None:
+            return ""
+
+        texto = str(sufijo).strip().strip("/")
+        if not texto:
+            return ""
+
+        return f"/{texto}"
+
+    @classmethod
+    def _aplicar_sufijo_topico(cls, topico, sufijo):
+        """Aplica el sufijo de instancia a un tópico si aún no termina con él."""
+        base = str(topico or "").strip().rstrip("/")
+        sufijo_norm = cls._normalizar_sufijo_instancia(sufijo)
+        if not base or not sufijo_norm:
+            return base
+        if base.endswith(sufijo_norm):
+            return base
+        return f"{base}{sufijo_norm}"
 
     def __init__(self, config, sensor_manager):
 
@@ -73,30 +110,43 @@ class MQTTManager:
         if canal_defecto:
             self.identificadores_canal.add(canal_defecto.lower())
 
+        # Sufijo opcional para aislar múltiples agentes simultáneos.
+        sufijo_cfg = (
+            self.config.get("sufijo_instancia")
+            if self.config.get("sufijo_instancia") is not None
+            else self.SUFIJO_INSTANCIA
+        )
+        self.sufijo_instancia = self._normalizar_sufijo_instancia(sufijo_cfg)
+
+        if any(c in self.sufijo_instancia for c in ("+", "#", "\x00")):
+            raise ValueError(
+                "El sufijo de instancia MQTT no puede contener comodines (+, #) ni caracteres nulos."
+            )
+
         # Tópicos configurables.
         topicos_cfg = self.config.get("topicos", {})
 
         if not isinstance(topicos_cfg, dict):
             topicos_cfg = {}
 
-        self.topico_telemetria = (
-            topicos_cfg.get("telemetria")
-            or self.TOPICO_TELEMETRIA_HELTEC
+        self.topico_telemetria = self._aplicar_sufijo_topico(
+            topicos_cfg.get("telemetria") or self.TOPICO_TELEMETRIA_HELTEC,
+            self.sufijo_instancia,
         )
 
-        self.topico_estado_sensor = (
-            topicos_cfg.get("estado_sensor")
-            or self.TOPICO_ESTADO_SENSOR_HELTEC
+        self.topico_estado_sensor = self._aplicar_sufijo_topico(
+            topicos_cfg.get("estado_sensor") or self.TOPICO_ESTADO_SENSOR_HELTEC,
+            self.sufijo_instancia,
         )
 
-        self.topico_eventos_sensor = (
-            topicos_cfg.get("eventos_sensor")
-            or self.TOPICO_EVENTOS_SENSOR_HELTEC
+        self.topico_eventos_sensor = self._aplicar_sufijo_topico(
+            topicos_cfg.get("eventos_sensor") or self.TOPICO_EVENTOS_SENSOR_HELTEC,
+            self.sufijo_instancia,
         )
 
-        self.topico_estado_dispositivo = (
-            topicos_cfg.get("estado_dispositivo")
-            or self.TOPICO_ESTADO_DISPOSITIVO_HELTEC
+        self.topico_estado_dispositivo = self._aplicar_sufijo_topico(
+            topicos_cfg.get("estado_dispositivo") or self.TOPICO_ESTADO_DISPOSITIVO_HELTEC,
+            self.sufijo_instancia,
         )
 
         self.topicos_estado = {
@@ -177,7 +227,12 @@ class MQTTManager:
             self._crear_cliente()
 
         self.logger.info(
-            "MQTTManager inicializado."
+            "MQTTManager inicializado. Tópicos activos: telemetria=%s, "
+            "estado_sensor=%s, eventos_sensor=%s, estado_dispositivo=%s",
+            self.topico_telemetria,
+            self.topico_estado_sensor,
+            self.topico_eventos_sensor,
+            self.topico_estado_dispositivo,
         )
 
     # --------------------------------------------------
@@ -287,18 +342,12 @@ class MQTTManager:
 
     def _obtener_suscripciones(self):
         """
-        Conserva el tópico general configurado.
+        Suscribe únicamente a los tópicos específicos configurados para esta
+        instancia (telemetría, estado de sensor, eventos y estado de dispositivo).
 
-        Añade únicamente los tópicos específicos que no estén
-        cubiertos por el filtro general.
-
-        Evita suscripciones solapadas que puedan generar
-        entregas duplicadas.
+        Evita comodines globales (como mayrin/#) para impedir cruces de mensajes
+        cuando se ejecutan múltiples agentes Mayrin simultáneamente en el mismo broker.
         """
-
-        suscripciones = [
-            (self.topico, self.qos)
-        ]
 
         topicos_especificos = (
             self.topico_telemetria,
@@ -307,29 +356,21 @@ class MQTTManager:
             self.topico_estado_dispositivo,
         )
 
-        for topico in topicos_especificos:
-
-            cubierto = any(
-                self._filtro_cubre_topico(filtro, topico)
-                for filtro, _ in suscripciones
-            )
-
-            if not cubierto:
-
-                suscripciones.append(
-                    (topico, self.qos)
-                )
-
-        # Eliminar duplicados conservando el orden.
+        # Eliminar vacíos y duplicados conservando el orden.
         resultado = []
         vistos = set()
 
-        for topico, qos in suscripciones:
+        for topico in topicos_especificos:
 
-            if topico not in vistos:
+            if isinstance(topico, str):
+                topico_limpio = topico.strip()
+            else:
+                topico_limpio = ""
 
-                vistos.add(topico)
-                resultado.append((topico, qos))
+            if topico_limpio and topico_limpio not in vistos:
+
+                vistos.add(topico_limpio)
+                resultado.append((topico_limpio, self.qos))
 
         return resultado
 
@@ -819,55 +860,22 @@ class MQTTManager:
     # --------------------------------------------------
 
     def _clasificar_topico(self, topic):
+        """
+        Identifica automáticamente el tipo de mensaje según los tópicos
+        declarados al inicio de la clase (o recibidos en configuración).
+        """
+        topic_normalizado = str(topic or "").strip()
 
         # Telemetría configurada explícitamente.
-        if topic == self.topico_telemetria:
+        if topic_normalizado == self.topico_telemetria:
             return "telemetria"
 
         # Tópicos de estado y eventos configurados.
-        if topic in self.topicos_estado:
-            return self.topicos_estado[topic]
-
-        partes = str(topic).split("/")
-
-        # Estado de dispositivos:
-        # mayrin/dispositivos/heltec_01/estado
-        if (
-            len(partes) == 4
-            and partes[0] == "mayrin"
-            and partes[1] == "dispositivos"
-            and partes[2]
-            and partes[3] == "estado"
-        ):
-
-            return "estado_dispositivo"
-
-        # Estado de sensores:
-        # mayrin/sensores/heltec_01/estado
-        if (
-            len(partes) == 4
-            and partes[0] == "mayrin"
-            and partes[1] == "sensores"
-            and partes[2]
-            and partes[3] == "estado"
-        ):
-
-            return "estado_sensor"
-
-        # Eventos de sensores:
-        # mayrin/sensores/heltec_01/eventos
-        if (
-            len(partes) == 4
-            and partes[0] == "mayrin"
-            and partes[1] == "sensores"
-            and partes[2]
-            and partes[3] == "eventos"
-        ):
-
-            return "evento_sensor"
+        if topic_normalizado in self.topicos_estado:
+            return self.topicos_estado[topic_normalizado]
 
         # Nunca convertir automáticamente un tópico desconocido
-        # en telemetría.
+        # (o perteneciente a otra instancia) en telemetría o estado.
         return "desconocido"
 
     # --------------------------------------------------
