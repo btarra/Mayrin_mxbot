@@ -43,6 +43,7 @@
 
 // --- Red Wi-Fi ---
 // No usar redes institucionales, ya que suelen bloquear tráfico MQTT (puerto 8883).
+// Se puede usar la conexión compartida del celular
 const char* WIFI_SSID     = "TU_RED_WIFI";
 const char* WIFI_PASSWORD = "TU_CONTRASENA_WIFI";
 
