@@ -1,0 +1,77 @@
+# ==========================================
+# VARIABLES DE ENTORNO Y CREDENCIALES
+# ==========================================
+
+# .env se incluye solo como plantilla con marcadores (sin claves reales)
+.env.*
+
+
+# ==========================================
+# PYTHON
+# ==========================================
+
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.coverage
+htmlcov/
+
+
+# ==========================================
+# ENTORNOS VIRTUALES
+# ==========================================
+
+venv/
+.venv/
+.venv-*/
+env/
+
+
+# ==========================================
+# REGISTROS
+# ==========================================
+
+logs/
+*.log
+
+
+# ==========================================
+# DATOS LOCALES, MEMORIA Y EVIDENCIAS
+# ==========================================
+
+sensores_db.json
+sensores_db_estados.json
+sensores_db_sin_asignar.json
+fichas_sensores.json
+identificaciones_sensores.json
+memoria_mayrin.json
+gemini_estadisticas.json
+datasheets/
+evidencias_sensores/
+
+
+# ==========================================
+# CONFIGURACION DE EDITORES
+# ==========================================
+
+.vscode/
+.idea/
+
+
+# ==========================================
+# ARCHIVOS TEMPORALES
+# ==========================================
+
+*.tmp
+*.bak
+*.bak_*
+
+
+# ==========================================
+# DISTRIBUCION Y COMPILACION
+# ==========================================
+
+build/
+dist/
+*.egg-info/
