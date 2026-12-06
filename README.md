@@ -23,6 +23,11 @@ El repositorio incluye **dos versiones de firmware** en la carpeta `Arduino IDE/
 1. **Heltec WiFi LoRa 32 V2** (`Mayrin_Heltec`): versión con adquisición analógica, conectividad Wi-Fi/MQTT TLS y soporte para la pantalla OLED integrada.
 2. **ESP32-WROOM-32 DEVKIT V1** (`Mayrin_VROOM`): versión adaptada para la placa estándar ESP32-WROOM-32 sin pantalla OLED integrada.
 
+### Especificación eléctrica del canal estándar
+
+- **Pin estándar de adquisición:** `GPIO32` (entrada analógica ADC).
+- **Referencia de sensor desconectado:** el montaje utiliza una resistencia de **42 kΩ** para mantener un voltaje constante de **142 mV**, el cual funciona como referencia eléctrica para identificar cuando no hay un sensor conectado al canal.
+
 ---
 
 ## Estructura del repositorio
@@ -137,7 +142,7 @@ python main.py
    - Credenciales de red Wi-Fi (SSID y contraseña).
    - Identificador del dispositivo (`DEVICE_ID`, debe coincidir con `Python/.env`) y token de autenticación (`DEVICE_TOKEN`) si aplica.
    - Dirección IP o URL del servidor donde corre el backend Python y parámetros del bróker MQTT si utilizas uno privado.
-   - Pin/canal ADC en caso de modificar el montaje físico de referencia.
+   - Pin/canal ADC y referencia de desconexión solo en caso de modificar el montaje físico estándar (`GPIO32` con resistencia de **42 kΩ** para una referencia constante de **142 mV**).
 3. Mantén intactos los tópicos MQTT y la estructura de los mensajes JSON para garantizar la compatibilidad con el backend Python.
 4. Selecciona la placa y el puerto COM/serial correspondiente y carga el programa.
 
@@ -174,8 +179,8 @@ Esta sección describe el propósito técnico de cada componente del repositorio
 
 | Archivo | Función dentro del sistema |
 | :--- | :--- |
-| **`Mayrin_Heltec`** | Firmware para la placa **Heltec WiFi LoRa 32 V2**. Adquiere lecturas analógicas, evalúa estados de presencia/desconexión del canal, gestiona la conexión Wi-Fi y MQTT sobre TLS, consulta el estado del núcleo y presenta información en la pantalla OLED integrada. |
-| **`Mayrin_VROOM`** | Firmware adaptado para la placa **ESP32-WROOM-32 DEVKIT V1**. Implementa la adquisición de señales, detección de estado de canal y comunicación Wi-Fi/MQTT TLS con el backend de Mayrin, prescindiendo del controlador de pantalla OLED. |
+| **`Mayrin_Heltec`** | Firmware para la placa **Heltec WiFi LoRa 32 V2**. Adquiere lecturas analógicas en `GPIO32`, evalúa estados de presencia/desconexión respecto a la referencia de 142 mV, gestiona la conexión Wi-Fi y MQTT sobre TLS, consulta el estado del núcleo y presenta información en la pantalla OLED integrada. |
+| **`Mayrin_VROOM`** | Firmware adaptado para la placa **ESP32-WROOM-32 DEVKIT V1**. Implementa la adquisición de señales en `GPIO32`, detección de estado de canal frente a la referencia de 142 mV y comunicación Wi-Fi/MQTT TLS con el backend de Mayrin, prescindiendo del controlador de pantalla OLED. |
 
 ---
 
