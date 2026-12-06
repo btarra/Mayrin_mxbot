@@ -135,6 +135,36 @@ python main.py
 
 ## Configuración del firmware (Arduino IDE)
 
+### Librerías requeridas para ESP32
+
+Antes de compilar y cargar el firmware en la ESP32, asegúrate de instalar el paquete de tarjetas **esp32** (*Espressif Systems*) desde el **Gestor de Tarjetas** y las siguientes librerías desde el **Gestor de Librerías** de Arduino IDE:
+
+**Librerías externas (instalar manualmente):**
+- `Adafruit_BusIO`
+- `Adafruit_GFX_Library` (`Adafruit_GFX.h`)
+- `Adafruit_SSD1306` (`Adafruit_SSD1306.h`)
+- `ArduinoJson` (`ArduinoJson.h`)
+- `DallasTemperature`
+- `ELMDuino`
+- `Heltec_ESP32_Dev-Boards`
+- `heltec-eink-modules`
+- `OneWire`
+- `PubSubClient` (`PubSubClient.h`)
+
+**Librerías incluidas con el core de ESP32 (no requieren instalación adicional):**
+- `WiFi.h`
+- `WiFiClient.h`
+- `WiFiClientSecure.h`
+- `HTTPClient.h`
+- `WebServer.h`
+- `ESPmDNS.h`
+- `Wire.h`
+- Cabeceras estándar del entorno ESP32/C (`time.h`, `stdlib.h`, `esp_system.h`)
+
+> **Archivos locales del sketch:** mantén `config.h` y `hivemq_ca.h` en la misma carpeta del archivo `.ino` para que la compilación y la validación TLS funcionen correctamente.
+
+### Pasos de configuración y carga
+
 1. Abre en **Arduino IDE** el archivo correspondiente a tu placa dentro de `Arduino IDE/`:
    - `Mayrin_Heltec` para **Heltec WiFi LoRa 32 V2**.
    - `Mayrin_VROOM` para **ESP32-WROOM-32 DEVKIT V1**.
