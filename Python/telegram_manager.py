@@ -302,13 +302,13 @@ class TelegramManager:
 
         topicos = {
             "telegram_entrada": (
-                "mayrin/heltec/telegram/entrada"
+                ((self.config.get("mqtt") or {}).get("topicos") or {}).get("oled_entrada", "mayrin/heltec/telegram/entrada")
             ),
             "telegram_salida": (
-                "mayrin/heltec/ia/respuesta"
+                ((self.config.get("mqtt") or {}).get("topicos") or {}).get("oled_respuesta", "mayrin/heltec/ia/respuesta")
             ),
             "ia_respuesta": (
-                "mayrin/heltec/ia/respuesta"
+                ((self.config.get("mqtt") or {}).get("topicos") or {}).get("oled_respuesta", "mayrin/heltec/ia/respuesta")
             )
         }
 
