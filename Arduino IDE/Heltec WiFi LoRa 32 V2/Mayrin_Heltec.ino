@@ -1,7 +1,5 @@
 #include <WiFi.h>
-#include <WiFiClient.h>
 #include <WiFiClientSecure.h>
-#include <HTTPClient.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <Wire.h>
@@ -17,12 +15,13 @@
 #include "hivemq_ca.h"
 
 // =====================================================
-// Firmware 0.7.1 - OLED + MQTT + CORE + TLS + GPIO32
+// Firmware 0.7.2 - OLED + MQTT + TLS + GPIO32
 // Identidad de canal separada de identidad física del sensor.
+// Comunicación exclusiva por MQTT (sin dependencia de IP local).
 // Toda la configuración de red, IDs y tópicos MQTT vive en config.h.
 // =====================================================
 
-#define FIRMWARE_VERSION "0.7.1"
+#define FIRMWARE_VERSION "0.7.2"
 
 // =====================================================
 // CONFIGURACION OLED
@@ -163,29 +162,6 @@ unsigned long ultimaComprobacionWiFi = 0;
 const unsigned long INTERVALO_RECONEXION = 10000;
 
 // =====================================================
-// COMUNICACION CON MAYRIN CORE
-// =====================================================
-
-bool coreDisponible = false;
-
-unsigned long ultimaComprobacionCore = 0;
-
-const unsigned long INTERVALO_ESTADO_CORE = 10000;
-
-// =====================================================
-// CONSTRUIR URL DEL CORE
-// =====================================================
-
-String obtenerURLCore(String endpoint) {
-
-    return String("http://") +
-           CORE_HOST +
-           ":" +
-           String(CORE_PORT) +
-           endpoint;
-}
-
-// =====================================================
 // FUNCIONES AUXILIARES
 // =====================================================
 
@@ -197,7 +173,6 @@ String obtenerIP() {
 
     return "Desconectado";
 }
-
 
 // Devuelve UTC ISO-8601 solo cuando el reloj ya tiene una fecha valida.
 String obtenerTimestampUTC() {
@@ -224,16 +199,6 @@ String obtenerTimestampUTC() {
     );
 
     return String(buffer);
-}
-
-// =====================================================
-// AUTENTICACION HTTP
-// =====================================================
-
-void configurarAutenticacion(HTTPClient &http) {
-
-    http.addHeader("X-Device-ID", DEVICE_ID);
-    http.addHeader("X-Device-Token", DEVICE_TOKEN);
 }
 
 // =====================================================
@@ -1009,7 +974,7 @@ void actualizarOLED() {
 
     display.drawLine(0, 11, 127, 11, SSD1306_WHITE);
 
-    display.setCursor(0, 14);
+    display.setCursor(0, 16);
 
     display.println(
         WiFi.status() == WL_CONNECTED
@@ -1017,7 +982,7 @@ void actualizarOLED() {
         : "Wi-Fi: DESCONECTADO"
     );
 
-    display.setCursor(0, 24);
+    display.setCursor(0, 28);
     display.print("IP: ");
 
     display.println(
@@ -1026,21 +991,14 @@ void actualizarOLED() {
         : "---"
     );
 
-    display.setCursor(0, 34);
-    display.print("CORE: ");
-
-    display.println(
-        coreDisponible ? "CONECTADO" : "SIN CONEXION"
-    );
-
-    display.setCursor(0, 44);
+    display.setCursor(0, 40);
     display.print("MQTT: ");
 
     display.println(
         mqttDisponible ? "CONECTADO" : "DESCONECTADO"
     );
 
-    display.setCursor(0, 56);
+    display.setCursor(0, 54);
     display.print("FW ");
     display.print(FIRMWARE_VERSION);
 
@@ -1182,7 +1140,6 @@ void configurarMQTT() {
 // =====================================================
 // ADC: PUBLICAR ESTADO DEL SENSOR
 // =====================================================
-
 
 bool publicarEstadoSensorADC(
     const char* evento,
@@ -2032,7 +1989,6 @@ void explorarEntradasAnalogicas() {
     }
 
     Serial.println("================================");
-
 }
 
 // =====================================================
@@ -2068,107 +2024,6 @@ void actualizarMQTT() {
         ultimoIntentoMQTT = ahora;
 
         conectarMQTT();
-    }
-}
-
-// =====================================================
-// CORE: CONSULTAR ESTADO
-// =====================================================
-
-void consultarEstadoCore() {
-
-    if (WiFi.status() != WL_CONNECTED) {
-
-        Serial.println("[Core] Wi-Fi desconectado.");
-
-        coreDisponible = false;
-        return;
-    }
-
-    Serial.println();
-    Serial.println("================================");
-    Serial.println("[Core] CONSULTANDO ESTADO");
-    Serial.println("================================");
-
-    String url = obtenerURLCore(
-        "/api/v1/device/status"
-    );
-
-    Serial.print("[Core] URL: ");
-    Serial.println(url);
-
-    WiFiClient cliente;
-    HTTPClient http;
-
-    http.setTimeout(5000);
-
-    if (!http.begin(cliente, url)) {
-
-        Serial.println("[Core] No se pudo iniciar HTTP.");
-
-        coreDisponible = false;
-        return;
-    }
-
-    configurarAutenticacion(http);
-
-    Serial.println("[Core] Ejecutando GET...");
-
-    int codigo = http.GET();
-
-    if (codigo >= 200 && codigo < 300) {
-
-        coreDisponible = true;
-
-        Serial.print("[Core] Mayrin Core disponible. HTTP ");
-        Serial.println(codigo);
-
-        Serial.println("[Core] Respuesta:");
-        Serial.println(http.getString());
-    }
-
-    else {
-
-        coreDisponible = false;
-
-        Serial.print("[Core] Error HTTP: ");
-        Serial.println(codigo);
-
-        Serial.print("[Core] Descripcion: ");
-        Serial.println(http.errorToString(codigo));
-
-        if (codigo > 0) {
-            Serial.println(http.getString());
-        }
-    }
-
-    http.end();
-
-    Serial.println("================================");
-}
-
-// =====================================================
-// CORE: ACTUALIZAR COMUNICACION
-// =====================================================
-
-void actualizarComunicacionCore() {
-
-    if (WiFi.status() != WL_CONNECTED) {
-
-        coreDisponible = false;
-        return;
-    }
-
-    unsigned long ahora = millis();
-
-    if (
-        ahora - ultimaComprobacionCore >=
-        INTERVALO_ESTADO_CORE
-    ) {
-
-        ultimaComprobacionCore = ahora;
-
-        consultarEstadoCore();
     }
 }
 
@@ -2237,13 +2092,6 @@ void rutaEstado() {
         WiFi.status() == WL_CONNECTED
         ? WiFi.RSSI() : 0
     );
-
-    json += "},";
-
-    json += "\"core\":{";
-
-    json += "\"disponible\":";
-    json += (coreDisponible ? "true" : "false");
 
     json += "},";
 
@@ -2342,7 +2190,6 @@ void rutaCapacidades() {
 // HTTP LOCAL: SENSORES
 // =====================================================
 
-
 void rutaSensores() {
 
     String json = "{";
@@ -2364,7 +2211,6 @@ void rutaSensores() {
     {
 
         json += "{";
-
 
         json += "\"canal_id\":\"heltec_gpio32_adc\",";
 
@@ -2388,7 +2234,6 @@ void rutaSensores() {
         json += ",\"actividad_detectada\":";
         json += (estadoADCClasificado && sensorADCConectado
             ? "true" : "false");
-
 
         json += ",\"adc\":";
         json += String(ultimoPromedioADC);
@@ -2546,7 +2391,6 @@ void conectarWiFi() {
 // COMPROBAR WIFI Y RECONEXION
 // =====================================================
 
-
 void comprobarWiFi() {
 
     if (WiFi.status() == WL_CONNECTED) {
@@ -2555,7 +2399,6 @@ void comprobarWiFi() {
         return;
     }
 
-    coreDisponible = false;
     mqttDisponible = false;
     horaSincronizada = false;
 
@@ -2669,9 +2512,6 @@ void setup() {
         conectarMQTT();
     }
 
-    ultimaComprobacionCore =
-        millis() - INTERVALO_ESTADO_CORE;
-
     actualizarOLED();
 }
 
@@ -2694,8 +2534,6 @@ void loop() {
     actualizarMQTT();
 
     explorarEntradasAnalogicas();
-
-    actualizarComunicacionCore();
 
     actualizarOLED();
 
