@@ -14,6 +14,13 @@ BASE_DIR = Path(__file__).resolve().parent
 # No sobrescribir variables ya definidas en el entorno del sistema.
 load_dotenv(BASE_DIR / ".env", override=False)
 
+# [OPCIONAL] En caso de que se use más de un agente simultáneamente,
+# cambiar el sufijo por otro número, ejemplo "/1", "/2" o "/3" según corresponda
+# (debe coincidir exactamente con el sufijo configurado en el firmware .ino).
+# Si solo se usa un agente, dejar vacío ("") para usar los tópicos base sin sufijo.
+# También puede definirse mediante la variable MQTT_SUFIJO_INSTANCIA en el archivo .env.
+SUFIJO_INSTANCIA = ""  # Se controla desde MQTT_SUFIJO_INSTANCIA en .env
+
 # Alias genéricos de canal centralizados para evitar duplicación entre managers.
 ALIASES_CANAL_GENERICOS = (
     "entrada_analogica_gpio36",
@@ -29,6 +36,29 @@ ALIASES_CANAL_GENERICOS = (
 # --------------------------------------------------
 # FUNCIONES AUXILIARES
 # --------------------------------------------------
+
+def _normalizar_sufijo_instancia(sufijo):
+    """Normaliza un sufijo opcional de instancia al formato '/<sufijo>' o ''."""
+    if sufijo is None:
+        return ""
+
+    texto = str(sufijo).strip().strip("/")
+    if not texto:
+        return ""
+
+    return f"/{texto}"
+
+
+def _aplicar_sufijo_topico(topico, sufijo):
+    """Aplica el sufijo de instancia a un tópico si aún no termina con él."""
+    base = str(topico or "").strip().rstrip("/")
+    sufijo_norm = _normalizar_sufijo_instancia(sufijo)
+    if not base or not sufijo_norm:
+        return base
+    if base.endswith(sufijo_norm):
+        return base
+    return f"{base}{sufijo_norm}"
+
 
 def obtener_variable(nombre, defecto=None):
     """
@@ -185,12 +215,25 @@ def validar_configuracion(config):
 
     _validar_texto(mqtt["client_id"], "MQTT_CLIENT_ID")
 
+    sufijo_instancia = mqtt.get("sufijo_instancia")
+    if sufijo_instancia is not None:
+        if not isinstance(sufijo_instancia, str) or any(
+            c in sufijo_instancia for c in ("+", "#", "\x00")
+        ):
+            raise ValueError(
+                "MQTT_SUFIJO_INSTANCIA no puede contener comodines (+, #) ni caracteres nulos."
+            )
+
     topicos = mqtt.get("topicos")
     if not isinstance(topicos, dict):
         raise ValueError("MQTT_TOPICS debe ser una configuración válida.")
 
     for nombre, topico in topicos.items():
         _validar_texto(topico, f"MQTT_TOPIC_{nombre.upper()}")
+        if "+" in topico or "#" in topico or "\x00" in topico:
+            raise ValueError(
+                f"MQTT_TOPIC_{nombre.upper()} no puede contener comodines (+, #) ni caracteres nulos."
+            )
 
     # INTELIGENCIA ARTIFICIAL
     ia = config["ia"]
@@ -353,6 +396,11 @@ def cargar_configuracion():
         )
     )
 
+    # Sufijo opcional para aislar múltiples agentes simultáneos.
+    sufijo_instancia = _normalizar_sufijo_instancia(
+        obtener_variable("MQTT_SUFIJO_INSTANCIA", SUFIJO_INSTANCIA)
+    )
+
     config = {
         "app": {
             "entorno": obtener_variable(
@@ -386,6 +434,7 @@ def cargar_configuracion():
             ),
             "device_id": device_id,
             "dispositivo_id": device_id,
+            "sufijo_instancia": sufijo_instancia or None,
             "topico": obtener_variable(
                 "MQTT_TOPIC",
                 "mayrin/sensores/#"
@@ -393,22 +442,48 @@ def cargar_configuracion():
             "qos": obtener_entero("MQTT_QOS", 1),
 
             "topicos": {
-                "telemetria": obtener_variable(
-                    "MQTT_TOPIC_TELEMETRIA",
-                    "mayrin/sensores/heltec/analogicas"
+                "telemetria": _aplicar_sufijo_topico(
+                    obtener_variable(
+                        "MQTT_TOPIC_TELEMETRIA",
+                        "mayrin/sensores/heltec/analogicas"
+                    ),
+                    sufijo_instancia,
                 ),
-                "estado_sensor": obtener_variable(
-                    "MQTT_TOPIC_ESTADO_SENSOR",
-                    "mayrin/sensores/heltec/estado"
+                "estado_sensor": _aplicar_sufijo_topico(
+                    obtener_variable(
+                        "MQTT_TOPIC_ESTADO_SENSOR",
+                        "mayrin/sensores/heltec/estado"
+                    ),
+                    sufijo_instancia,
                 ),
-                "eventos_sensor": obtener_variable(
-                    "MQTT_TOPIC_EVENTOS_SENSOR",
-                    "mayrin/sensores/heltec/eventos"
+                "eventos_sensor": _aplicar_sufijo_topico(
+                    obtener_variable(
+                        "MQTT_TOPIC_EVENTOS_SENSOR",
+                        "mayrin/sensores/heltec/eventos"
+                    ),
+                    sufijo_instancia,
                 ),
-                "estado_dispositivo": obtener_variable(
-                    "MQTT_TOPIC_ESTADO_DISPOSITIVO",
-                    "mayrin/dispositivos/heltec/estado"
-                )
+                "estado_dispositivo": _aplicar_sufijo_topico(
+                    obtener_variable(
+                        "MQTT_TOPIC_ESTADO_DISPOSITIVO",
+                        "mayrin/dispositivos/heltec/estado"
+                    ),
+                    sufijo_instancia,
+                ),
+                "oled_entrada": _aplicar_sufijo_topico(
+                    obtener_variable(
+                        "MQTT_TOPIC_OLED_ENTRADA",
+                        "mayrin/heltec/telegram/entrada"
+                    ),
+                    sufijo_instancia,
+                ),
+                "oled_respuesta": _aplicar_sufijo_topico(
+                    obtener_variable(
+                        "MQTT_TOPIC_OLED_RESPUESTA",
+                        "mayrin/heltec/ia/respuesta"
+                    ),
+                    sufijo_instancia,
+                ),
             }
         },
 
