@@ -237,7 +237,7 @@ Esta sección describe el propósito técnico de cada componente del repositorio
 | :--- | :--- |
 | **`Mayrin_Heltec/Mayrin_Heltec.ino`** | Firmware `0.7.2` para **Heltec WiFi LoRa 32 V2**. Adquiere lecturas analógicas en `GPIO32` (`heltec_gpio32_adc`), clasifica presencia/desconexión respecto a la referencia de 142 mV, se comunica 100% por MQTT + TLS, expone diagnóstico HTTP local y despliega estado y mensajes en la pantalla OLED integrada. |
 | **`Mayrin_VROOM/Mayrin_ESP32_DevKitV1.ino`** | Firmware `0.7.2` para **ESP32-WROOM-32 DEVKIT V1**. Implementa la adquisición en `GPIO32` (`esp32_gpio32_adc`), clasificación de estado de canal, diagnóstico HTTP local y comunicación 100% MQTT + TLS sin controlador OLED, usando el LED integrado (`GPIO2`) como indicador de estado. |
-| **`config.example.h`** | Plantilla pública de configuración (renombrar localmente a `config.h`) que centraliza Wi-Fi, `SUFIJO_INSTANCIA`, `DEVICE_ID`, `MDNS_HOST`, `MQTT_CLIENT_ID` y los tópicos MQTT para mantener el `.ino` sin cambios. |
+| **`config.h`** | Plantilla pública de configuración que centraliza Wi-Fi, `SUFIJO_INSTANCIA`, `DEVICE_ID`, `MDNS_HOST`, `MQTT_CLIENT_ID` y los tópicos MQTT para mantener el `.ino` sin cambios. |
 | **`hivemq_ca.h`** | Certificado raíz público (CA) compartido por ambas placas para validar la conexión cifrada TLS con HiveMQ en el puerto `8883`. |
 
 ---
