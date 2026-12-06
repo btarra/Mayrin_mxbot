@@ -19,6 +19,7 @@
 // =====================================================
 // Firmware 0.7.1 - OLED + MQTT + CORE + TLS + GPIO32
 // Identidad de canal separada de identidad física del sensor.
+// Toda la configuración de red, IDs y tópicos MQTT vive en config.h.
 // =====================================================
 
 #define FIRMWARE_VERSION "0.7.1"
@@ -52,18 +53,6 @@ const unsigned long INTERVALO_OLED = 200;
 // =====================================================
 
 #define PIN_SENSOR_ADC 32
-
-#define TOPICO_ENTRADAS_ANALOGICAS \
-    "mayrin/sensores/heltec/analogicas"
-
-#define TOPICO_ESTADO_SENSOR \
-    "mayrin/sensores/heltec/estado"
-
-#define TOPICO_EVENTOS_SENSOR \
-    "mayrin/sensores/heltec/eventos"
-
-#define TOPICO_ESTADO_DISPOSITIVO \
-    "mayrin/dispositivos/heltec/estado"
 
 #define INTERVALO_EXPLORACION_ADC 1000
 #define NUM_MUESTRAS_ADC 16
@@ -103,16 +92,8 @@ int ultimoVoltajeADC = 0;
 int ultimaVariacionADC = 0;
 
 // =====================================================
-// CONFIGURACION MQTT
+// CLIENTE Y ESTADO MQTT
 // =====================================================
-
-#define MQTT_HOST "broker.hivemq.com"
-#define MQTT_PORT 8883
-
-#define MQTT_CLIENT_ID "mayrin_heltec_01_oled"
-
-#define TOPICO_TELEGRAM "mayrin/heltec/telegram/entrada"
-#define TOPICO_IA "mayrin/heltec/ia/respuesta"
 
 WiFiClientSecure clienteTLS;
 PubSubClient mqttClient(clienteTLS);
@@ -1164,7 +1145,36 @@ void configurarMQTT() {
     Serial.println("[MQTT] TLS con validacion CA.");
 
     Serial.print("[MQTT] Broker: ");
-    Serial.println(MQTT_HOST);
+    Serial.print(MQTT_HOST);
+    Serial.print(":");
+    Serial.println(MQTT_PORT);
+
+    Serial.print("[MQTT] Client ID: ");
+    Serial.println(MQTT_CLIENT_ID);
+
+    Serial.print("[MQTT] Device ID: ");
+    Serial.println(DEVICE_ID);
+
+    Serial.print("[MQTT] Sufijo instancia: ");
+    Serial.println(
+        strlen(SUFIJO_INSTANCIA) > 0
+        ? SUFIJO_INSTANCIA
+        : "(vacio - agente unico)"
+    );
+
+    Serial.println("[MQTT] Topicos activos (config.h -> concordar con Python/.env):");
+    Serial.print("  - telemetria         -> ");
+    Serial.println(TOPICO_ENTRADAS_ANALOGICAS);
+    Serial.print("  - estado_sensor      -> ");
+    Serial.println(TOPICO_ESTADO_SENSOR);
+    Serial.print("  - eventos_sensor     -> ");
+    Serial.println(TOPICO_EVENTOS_SENSOR);
+    Serial.print("  - estado_dispositivo -> ");
+    Serial.println(TOPICO_ESTADO_DISPOSITIVO);
+    Serial.print("  - oled_entrada       -> ");
+    Serial.println(TOPICO_TELEGRAM);
+    Serial.print("  - oled_respuesta     -> ");
+    Serial.println(TOPICO_IA);
 
     Serial.println("================================");
 }
@@ -1432,46 +1442,46 @@ void conectarMQTT() {
     // si el broker detecta una desconexion inesperada,
     // publicara este estado retenido.
 
-StaticJsonDocument<512> documentoLWT;
+    StaticJsonDocument<512> documentoLWT;
 
-documentoLWT["tipo"] = "estado_dispositivo";
-documentoLWT["estado"] = "desconectado";
-documentoLWT["device_id"] = DEVICE_ID;
-documentoLWT["dispositivo"] = "heltec_wifi_lora_32_v2";
-documentoLWT["firmware"] = FIRMWARE_VERSION;
+    documentoLWT["tipo"] = "estado_dispositivo";
+    documentoLWT["estado"] = "desconectado";
+    documentoLWT["device_id"] = DEVICE_ID;
+    documentoLWT["dispositivo"] = "heltec_wifi_lora_32_v2";
+    documentoLWT["firmware"] = FIRMWARE_VERSION;
 
-char mensajeLWT[512] = {0};
+    char mensajeLWT[512] = {0};
 
-const size_t longitudEsperadaLWT = measureJson(documentoLWT);
+    const size_t longitudEsperadaLWT = measureJson(documentoLWT);
 
-if (documentoLWT.overflowed() ||
-    longitudEsperadaLWT >= sizeof(mensajeLWT)) {
-    Serial.println(
-        "[MQTT][JSON][ERROR] Documento o buffer insuficiente para el LWT."
+    if (documentoLWT.overflowed() ||
+        longitudEsperadaLWT >= sizeof(mensajeLWT)) {
+        Serial.println(
+            "[MQTT][JSON][ERROR] Documento o buffer insuficiente para el LWT."
+        );
+        Serial.print("[MQTT][JSON] Uso de memoria LWT: ");
+        Serial.println(documentoLWT.memoryUsage());
+        Serial.print("[MQTT][JSON] Longitud requerida LWT: ");
+        Serial.println(longitudEsperadaLWT);
+        return;
+    }
+
+    size_t longitudLWT = serializeJson(
+        documentoLWT,
+        mensajeLWT,
+        sizeof(mensajeLWT)
     );
-    Serial.print("[MQTT][JSON] Uso de memoria LWT: ");
-    Serial.println(documentoLWT.memoryUsage());
-    Serial.print("[MQTT][JSON] Longitud requerida LWT: ");
-    Serial.println(longitudEsperadaLWT);
-    return;
-}
 
-size_t longitudLWT = serializeJson(
-    documentoLWT,
-    mensajeLWT,
-    sizeof(mensajeLWT)
-);
-
-if (longitudLWT == 0 || longitudLWT != longitudEsperadaLWT) {
-    Serial.println(
-        "[MQTT][JSON][ERROR] Serializacion incompleta del mensaje LWT."
-    );
-    Serial.print("[MQTT][JSON] Medida/serializada LWT: ");
-    Serial.print(longitudEsperadaLWT);
-    Serial.print("/");
-    Serial.println(longitudLWT);
-    return;
-}
+    if (longitudLWT == 0 || longitudLWT != longitudEsperadaLWT) {
+        Serial.println(
+            "[MQTT][JSON][ERROR] Serializacion incompleta del mensaje LWT."
+        );
+        Serial.print("[MQTT][JSON] Medida/serializada LWT: ");
+        Serial.print(longitudEsperadaLWT);
+        Serial.print("/");
+        Serial.println(longitudLWT);
+        return;
+    }
 
     bool conectado = mqttClient.connect(
         MQTT_CLIENT_ID,
@@ -1890,11 +1900,6 @@ void explorarEntradasAnalogicas() {
     }
 
     // ---------------------------------------------
-    // CONSTRUIR JSON NEUTRAL
-    // ---------------------------------------------
-
-
-    // ---------------------------------------------
     // CONSTRUIR TELEMETRIA DEL CANAL ADC
     // ---------------------------------------------
 
@@ -1958,7 +1963,6 @@ void explorarEntradasAnalogicas() {
 
     // Estado electrico del canal; no equivale a identidad fisica.
     documento["estado_canal"] = "senal_detectada";
-    documento["clasificacion_electrica"] = "fuera_de_referencia";
 
     char payload[768] = {0};
 
@@ -2475,13 +2479,13 @@ void iniciarServiciosRed() {
 
     if (!mdnsIniciado) {
 
-        if (MDNS.begin("mayrin-heltec")) {
+        if (MDNS.begin(MDNS_HOST)) {
 
             mdnsIniciado = true;
 
-            Serial.println(
-                "mDNS iniciado: mayrin-heltec.local"
-            );
+            Serial.print("mDNS iniciado: ");
+            Serial.print(MDNS_HOST);
+            Serial.println(".local");
         }
     }
 
