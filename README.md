@@ -117,6 +117,14 @@ Abre el archivo `Python/.env` y reemplaza todos los marcadores `PONER_AQUI_...` 
 > python -c "import secrets; print(secrets.token_hex(24))"
 > ```
 
+#### Aislamiento de múltiples instancias (`MQTT_SUFIJO_INSTANCIA`)
+
+Todos los tópicos MQTT del backend (telemetría, estado de sensor, eventos, estado de dispositivo y tópicos de pantalla OLED) se configuran exclusivamente desde `Python/.env`, sin necesidad de editar archivos `.py`:
+
+- **Un solo agente (configuración por defecto):** deja `MQTT_SUFIJO_INSTANCIA=` vacío. Mayrin utilizará los 6 tópicos base sin sufijo (`mayrin/sensores/heltec/analogicas`, `mayrin/sensores/heltec/estado`, `mayrin/sensores/heltec/eventos`, `mayrin/dispositivos/heltec/estado`, `mayrin/heltec/telegram/entrada` y `mayrin/heltec/ia/respuesta`).
+- **Varios agentes simultáneos en el mismo bróker:** asigna un número o etiqueta en `MQTT_SUFIJO_INSTANCIA` (por ejemplo `MQTT_SUFIJO_INSTANCIA=/1`, `2` o `nuevo`). Al arrancar, `config.py`, `mqtt_manager.py` y `telegram_manager.py` normalizan automáticamente el valor (anteponiendo `/` si falta y bloqueando comodines `+` o `#`) y lo añaden al final de los 6 tópicos activos (por ejemplo, `mayrin/sensores/heltec/analogicas/1`), suscribiéndose estrictamente a esa ruta para evitar cruces de mensajes entre estaciones.
+- **Requisitos adicionales por estación:** cuando operes múltiples instancias en paralelo, asigna también un `MQTT_CLIENT_ID`, `DEVICE_ID` y `TELEGRAM_TOKEN` propios a cada instancia, configura exactamente el mismo sufijo en su firmware `.ino` y reinicia `main.py` cada vez que modifiques `.env`.
+
 ### 4. Validar la configuración y ejecutar Mayrin
 
 Antes del primer arranque, ejecuta el verificador incluido para comprobar que las dependencias y las variables obligatorias de `.env` estén correctamente configuradas:
@@ -171,9 +179,10 @@ Antes de compilar y cargar el firmware en la ESP32, asegúrate de instalar el pa
 2. Actualiza los parámetros propios de tu entorno antes de compilar:
    - Credenciales de red Wi-Fi (SSID y contraseña).
    - Identificador del dispositivo (`DEVICE_ID`, debe coincidir con `Python/.env`) y token de autenticación (`DEVICE_TOKEN`) si aplica.
+   - Sufijo de instancia en los tópicos MQTT (`SUFIJO_INSTANCIA`): déjalo vacío (`""`) si ejecutas un solo agente, o coloca exactamente el mismo sufijo definido en `MQTT_SUFIJO_INSTANCIA` dentro de `Python/.env` (por ejemplo `"/1"`, `"/2"` o `"/nuevo"`), ya que el microcontrolador no lee el archivo `.env` del servidor.
    - Dirección IP o URL del servidor donde corre el backend Python y parámetros del bróker MQTT si utilizas uno privado.
    - Pin/canal ADC y referencia de desconexión solo en caso de modificar el montaje físico estándar (`GPIO32` con resistencia **pulldown** a tierra de **42 kΩ** para una referencia constante de **142 mV**).
-3. Mantén intactos los tópicos MQTT y la estructura de los mensajes JSON para garantizar la compatibilidad con el backend Python.
+3. Mantén intacta la estructura base de los tópicos MQTT y los campos de los mensajes JSON para garantizar la compatibilidad con el backend Python.
 4. Selecciona la placa y el puerto COM/serial correspondiente y carga el programa.
 
 ---
@@ -186,16 +195,16 @@ Esta sección describe el propósito técnico de cada componente del repositorio
 
 | Archivo | Función dentro del sistema |
 | :--- | :--- |
-| **`.env`** | Plantilla de configuración con las variables de entorno del sistema (tokens, claves de API, parámetros MQTT, seguridad e identificación de dispositivos). |
+| **`.env`** | Archivo central de configuración con las variables de entorno del sistema (tokens, claves de API, parámetros MQTT, los 6 tópicos activos, `MQTT_SUFIJO_INSTANCIA`, seguridad e identificación de dispositivos). |
 | **`main.py`** | Punto de entrada principal; orquesta la inicialización, conexión entre módulos, ejecución concurrente de servicios y cierre ordenado de Mayrin. |
-| **`config.py`** | Carga, interpreta y valida las variables definidas en `.env`, aplicando valores de respaldo y reglas de seguridad antes del arranque. |
+| **`config.py`** | Carga, interpreta y valida las variables definidas en `.env`, aplicando automáticamente `MQTT_SUFIJO_INSTANCIA` a los 6 tópicos MQTT y verificando reglas de seguridad antes del arranque. |
 | **`verificar_entorno.py`** | Script de diagnóstico previo que verifica la instalación de las librerías de `requirements.txt` y comprueba que los campos obligatorios de `.env` no conserven marcadores sin editar. |
 | **`requirements.txt`** | Listado de dependencias externas de Python necesarias para ejecutar el proyecto. |
 | **`logging_config.py`** | Configura el sistema centralizado de registros (*logs*) en consola y archivo para trazabilidad y depuración. |
 | **`auth.py`** | Gestiona la autenticación y validación de credenciales tanto administrativas como de dispositivos físicos autorizados. |
 | **`models.py`** | Define las estructuras y modelos de datos utilizados para validar solicitudes, entidades y respuestas internas del sistema. |
 | **`admin_api.py`** | Expone los endpoints HTTP de administración y estado del servicio mediante FastAPI y Uvicorn. |
-| **`mqtt_manager.py`** | Administra la conexión segura (TLS) con el bróker MQTT, las suscripciones a tópicos, el parseo de paquetes entrantes y la publicación hacia el hardware. |
+| **`mqtt_manager.py`** | Administra la conexión segura (TLS) con el bróker MQTT, se suscribe estrictamente a los tópicos configurados desde `.env`, valida paquetes entrantes y publica hacia el hardware. |
 | **`sensor_manager.py`** | Núcleo de gestión de sensores: almacena lecturas, separa canales físicos de sensores confirmados, gestiona estados, eventos, historial y persistencia local en JSON. |
 | **`identificador_sensores.py`** | Coordina la identificación técnica y el registro de fichas de sensores a partir de evidencia eléctrica, visual y documental. |
 | **`datasheet_manager.py`** | Indexa, cachea y extrae texto relevante de hojas de datos técnicas (PDF) para suministrar contexto verificable al agente. |
@@ -203,7 +212,7 @@ Esta sección describe el propósito técnico de cada componente del repositorio
 | **`memory_manager.py`** | Administra el historial conversacional reciente por usuario para dar continuidad al diálogo sin desbordar el contexto. |
 | **`personalidad_mayrin.py`** | Define el perfil base, directrices de comportamiento, estilo comunicativo e identidad del agente Mayrin. |
 | **`personality_manager.py`** | Carga, ensambla y suministra las instrucciones de personalidad al gestor de IA durante la ejecución. |
-| **`telegram_manager.py`** | Capa de interacción con el usuario en Telegram: gestiona comandos, menús interactivos, recepción de texto/imágenes, flujos de calibración y presentación de mediciones. |
+| **`telegram_manager.py`** | Capa de interacción con el usuario en Telegram: gestiona comandos, menús interactivos, recepción de texto/imágenes, flujos de calibración, presentación de mediciones y envío hacia los tópicos OLED definidos en `.env`. |
 
 ### Carpeta `Arduino IDE/`
 
@@ -218,4 +227,3 @@ Esta sección describe el propósito técnico de cada componente del repositorio
 
 - **Autor:** Bryan Manuel Tarra Hernández (`btarra833@uan.edu.co`)
 - **Licencia:** Este proyecto se distribuye bajo la licencia **MIT**. Consulta el archivo [`LICENSE`](LICENSE) para más detalles.
-````[cite: 1]
