@@ -30,7 +30,7 @@ El repositorio incluye **dos versiones de firmware (`0.7.2`)** dentro de `Arduin
 ### Especificación eléctrica del canal estándar
 
 - **Pin estándar de adquisición:** `GPIO32` (`ADC1_CH4`, compatible con Wi-Fi activo).
-- **Referencia de sensor desconectado:** el montaje utiliza una resistencia **pulldown** (conectada a tierra / `GND`) de **42 kΩ** para mantener un voltaje constante de **142 mV** (`±15 mV`), el cual funciona como referencia eléctrica para identificar cuando no hay un sensor conectado al canal.
+- **Referencia de sensor desconectado:** el montaje utiliza una resistencia **pulldown** (conectada a tierra / `GND`) de **47 kΩ** para mantener un voltaje constante de **142 mV** (`±15 mV`), el cual funciona como referencia eléctrica para identificar cuando no hay un sensor conectado al canal.
 - **Nota para ESP32-WROOM-32 DEVKIT V1:** la referencia de `142 mV` fue medida en la Heltec. Al armar el circuito en una DevKit V1, revisa `[ADC] Voltaje` en el Monitor Serie con el sensor desconectado (manteniendo tu resistencia pulldown) y ajusta `VOLTAJE_REFERENCIA_DESCONECTADO_MV` en el `.ino` solo si el voltaje en reposo de tu placa difiere.
 
 ---
