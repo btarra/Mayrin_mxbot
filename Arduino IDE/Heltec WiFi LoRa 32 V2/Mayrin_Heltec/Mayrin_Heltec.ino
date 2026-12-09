@@ -10,15 +10,16 @@
 #include <time.h>
 #include <stdlib.h>
 #include <esp_system.h>
+#include <driver/rtc_io.h>
 
 #include "config.h"
 #include "hivemq_ca.h"
 
 // =====================================================
 // Firmware 0.7.2 - OLED + MQTT + TLS + GPIO32
-// Identidad de canal separada de identidad física del sensor.
-// Comunicación exclusiva por MQTT (sin dependencia de IP local).
-// Toda la configuración de red, IDs y tópicos MQTT vive en config.h.
+// Identidad de canal separada de identidad fisica del sensor.
+// Comunicacion exclusiva por MQTT (sin dependencia de IP local).
+// Toda la configuracion de red, IDs y topicos MQTT vive en config.h.
 // =====================================================
 
 #define FIRMWARE_VERSION "0.7.2"
@@ -56,15 +57,24 @@ const unsigned long INTERVALO_OLED = 200;
 #define INTERVALO_EXPLORACION_ADC 1000
 #define NUM_MUESTRAS_ADC 16
 
-// Perfil de detección eléctrica para el canal ADC GPIO32.
-// Estos valores corresponden al montaje medido con el KY-024
-// y la resistencia pulldown; NO son universales para otros sensores.
+// Perfil de deteccion electrica para el canal ADC GPIO32 con pulldown 47 kOhm.
 #define VOLTAJE_REFERENCIA_DESCONECTADO_MV 142
-#define TOLERANCIA_REFERENCIA_DESCONECTADO_MV 15
+#define TOLERANCIA_REFERENCIA_DESCONECTADO_MV 1
 
-// Cantidad de adquisiciones consecutivas para clasificar o cambiar estado.
-// Con INTERVALO_EXPLORACION_ADC=1000, equivale aproximadamente a 3 s.
-#define CICLOS_CONFIRMACION 3
+// Variacion maxima permitida dentro de las 16 muestras para considerar
+// la senal electricamente plana en desconexion (margen minimo de 2 LSB).
+#define MAX_VARIACION_ADC_DESCONECTADO 2
+
+// Cantidad de lecturas consecutivas para confirmar conexion o desconexion.
+// - Conexion: 3 lecturas (~3 s) para evitar falsos positivos por ruido.
+// - Desconexion: 2 lecturas consecutivas constantes en 142 +/- 1 mV (~2 s).
+//   Ninguna de estas 2 lecturas se publica como telemetria por MQTT.
+#define CICLOS_CONFIRMACION_CONEXION 3
+#define CICLOS_CONFIRMACION_DESCONEXION 2
+
+// Umbral para distinguir circuito abierto (pull-up ~45k vs pulldown 47k -> ~1650 mV)
+// de un sensor conectado entregando 0 V (ej. FC-51 detectando obstaculo -> < 400 mV).
+#define UMBRAL_PULLUP_DESCONECTADO_MV 1000
 
 unsigned long ultimaExploracionADC = 0;
 
@@ -75,12 +85,17 @@ uint32_t contadorLecturas = 0;
 uint8_t ciclosConexionADC = 0;
 uint8_t ciclosDesconexionADC = 0;
 
-// Estado físico/electrico clasificado. Antes de reunir evidencia suficiente,
+// Control de constancia de voltaje, prueba de impedancia y salida serial limpia.
+int ultimoVoltajeReferencia_mV = -1;
+int ultimoVoltajePullUp_mV = 0;
+bool avisoDesconectadoMostrado = false;
+
+// Estado fisico/electrico clasificado. Antes de reunir evidencia suficiente,
 // la presencia se mantiene DESCONOCIDA y no se publica como false.
 bool sensorADCConectado = false;
 bool estadoADCClasificado = false;
 
-// Indica que ya se realizó la primera adquisición ADC.
+// Indica que ya se realizo la primera adquisicion ADC.
 bool estadoADCInicializado = false;
 
 // Indica que falta publicar el primer estado retenido.
@@ -89,6 +104,25 @@ bool estadoADCPendienteSincronizar = true;
 int ultimoPromedioADC = 0;
 int ultimoVoltajeADC = 0;
 int ultimaVariacionADC = 0;
+
+// Activa brevemente el pull-up interno del ESP32 (~45 kOhm) para distinguir
+// un canal desconectado (solo pulldown 47 kOhm) de un sensor en nivel LOW (0 V).
+int medirVoltajeConPullUpInterno() {
+
+    rtc_gpio_pullup_en((gpio_num_t)PIN_SENSOR_ADC);
+    delay(3);
+
+    uint32_t suma_mV = 0;
+
+    for (uint8_t i = 0; i < 4; i++) {
+        suma_mV += analogReadMilliVolts(PIN_SENSOR_ADC);
+        delay(1);
+    }
+
+    rtc_gpio_pullup_dis((gpio_num_t)PIN_SENSOR_ADC);
+
+    return suma_mV / 4;
+}
 
 // =====================================================
 // CLIENTE Y ESTADO MQTT
@@ -1154,14 +1188,12 @@ bool publicarEstadoSensorADC(
         return false;
     }
 
-    // El documento y el buffer se amplian para evitar que la serializacion
-    // del estado completo exceda la capacidad anterior de 512 bytes.
     StaticJsonDocument<1024> documento;
 
     documento["tipo"] = "estado_canal";
     documento["evento"] = evento ? evento : "estado_desconocido";
 
-    // Identidad del canal, NO de un sensor físico.
+    // Identidad del canal, NO de un sensor fisico.
     documento["canal_id"] = "heltec_gpio32_adc";
     documento["device_id"] = DEVICE_ID;
     documento["dispositivo"] = "heltec_wifi_lora_32_v2";
@@ -1188,12 +1220,18 @@ bool publicarEstadoSensorADC(
     documento["senal_fuera_referencia"] = sensorADCConectado;
     documento["referencia_desconexion_detectada"] =
         !sensorADCConectado;
-    documento["metodo_deteccion"] = "banda_referencia_analogica";
+    documento["metodo_deteccion"] = "banda_referencia_con_pullup";
     documento["referencia_desconectado_mV"] =
         VOLTAJE_REFERENCIA_DESCONECTADO_MV;
     documento["tolerancia_referencia_mV"] =
         TOLERANCIA_REFERENCIA_DESCONECTADO_MV;
-    documento["ciclos_confirmacion"] = CICLOS_CONFIRMACION;
+    documento["umbral_pullup_desconectado_mV"] =
+        UMBRAL_PULLUP_DESCONECTADO_MV;
+    documento["voltaje_pullup_mV"] = ultimoVoltajePullUp_mV;
+    documento["ciclos_confirmacion"] = CICLOS_CONFIRMACION_DESCONEXION;
+    documento["ciclos_confirmacion_conexion"] = CICLOS_CONFIRMACION_CONEXION;
+    documento["ciclos_confirmacion_desconexion"] = CICLOS_CONFIRMACION_DESCONEXION;
+    documento["max_variacion_adc_desconectado"] = MAX_VARIACION_ADC_DESCONECTADO;
     documento["motivo"] = motivo ? motivo : "sin_motivo";
     documento["voltaje_mV"] = ultimoVoltajeADC;
     documento["adc"] = ultimoPromedioADC;
@@ -1207,8 +1245,6 @@ bool publicarEstadoSensorADC(
 
     documento["firmware"] = FIRMWARE_VERSION;
 
-    // Diagnostico previo: diferencia un desbordamiento del documento
-    // de un buffer de salida insuficiente.
     const size_t longitudEsperada = measureJson(documento);
 
     if (documento.overflowed()) {
@@ -1286,8 +1322,6 @@ bool publicarEstadoSensorADC(
         );
     }
 
-    // La sincronizacion del estado retenido se controla de forma
-    // independiente del envio del evento no retenido.
     return estadoOK;
 }
 
@@ -1473,8 +1507,7 @@ void conectarMQTT() {
         // Publicar estado de dispositivo conectado.
         publicarEstadoDispositivo("conectado");
 
-        // Sincronizar únicamente si ya existe una clasificación.
-        // La primera lectura por sí sola no equivale a presencia.
+        // Sincronizar unicamente si ya existe una clasificacion.
         if (estadoADCClasificado) {
 
             bool sincronizado = publicarEstadoSensorADC(
@@ -1584,10 +1617,205 @@ void explorarEntradasAnalogicas() {
     ultimoVoltajeADC = voltaje_mV;
     ultimaVariacionADC = variacionADC;
 
-    // La primera adquisición ya se realizó.
+    // La primera adquisicion ya se realizo.
     estadoADCInicializado = true;
 
-    // Mostrar información de adquisición.
+    // ---------------------------------------------
+    // CLASIFICACION POR REFERENCIA CONSTANTE + IMPEDANCIA (PULL-UP)
+    // ---------------------------------------------
+
+    const int diferenciaReferencia_mV = abs(
+        voltaje_mV - VOLTAJE_REFERENCIA_DESCONECTADO_MV
+    );
+
+    const bool dentroBandaDesconexion =
+        diferenciaReferencia_mV <=
+        TOLERANCIA_REFERENCIA_DESCONECTADO_MV;
+
+    const bool senalPlana =
+        variacionADC <= MAX_VARIACION_ADC_DESCONECTADO;
+
+    const bool estableRespectoAnterior =
+        (ultimoVoltajeReferencia_mV < 0) ||
+        (abs(voltaje_mV - ultimoVoltajeReferencia_mV) <=
+         TOLERANCIA_REFERENCIA_DESCONECTADO_MV);
+
+    const bool enReferenciaConstante =
+        dentroBandaDesconexion &&
+        senalPlana &&
+        estableRespectoAnterior;
+
+    // Solo se prueba el pull-up interno cuando la lectura cae en 142 +/- 1 mV.
+    // Si el voltaje sube >= 1000 mV, no hay sensor jalando a GND (canal abierto).
+    // Si se queda < 1000 mV, hay un sensor activo en LOW (como el FC-51 con obstaculo).
+    bool canalSinSensor = false;
+
+    if (enReferenciaConstante) {
+        ultimoVoltajeReferencia_mV = voltaje_mV;
+        ultimoVoltajePullUp_mV = medirVoltajeConPullUpInterno();
+        canalSinSensor = (ultimoVoltajePullUp_mV >= UMBRAL_PULLUP_DESCONECTADO_MV);
+    }
+    else {
+        ultimoVoltajeReferencia_mV = -1;
+        ultimoVoltajePullUp_mV = 0;
+    }
+
+    bool clasificacionInicialADC = false;
+
+    if (!estadoADCClasificado) {
+
+        if (canalSinSensor) {
+
+            ciclosDesconexionADC++;
+            ciclosConexionADC = 0;
+
+            if (ciclosDesconexionADC >= CICLOS_CONFIRMACION_DESCONEXION) {
+                estadoADCClasificado = true;
+                sensorADCConectado = false;
+                clasificacionInicialADC = true;
+            }
+        }
+        else {
+
+            ciclosConexionADC++;
+            ciclosDesconexionADC = 0;
+
+            if (ciclosConexionADC >= CICLOS_CONFIRMACION_CONEXION) {
+                estadoADCClasificado = true;
+                sensorADCConectado = true;
+                clasificacionInicialADC = true;
+            }
+        }
+
+        if (clasificacionInicialADC) {
+
+            ciclosConexionADC = 0;
+            ciclosDesconexionADC = 0;
+            estadoADCPendienteSincronizar = true;
+
+            if (mqttClient.connected()) {
+                bool publicado = publicarEstadoSensorADC(
+                    "estado_inicial",
+                    sensorADCConectado
+                        ? "clasificacion_inicial_sensor_presente"
+                        : "clasificacion_inicial_canal_abierto",
+                    false
+                );
+
+                estadoADCPendienteSincronizar = !publicado;
+            }
+        }
+        else {
+            return;
+        }
+    }
+
+    else if (sensorADCConectado) {
+
+        // Solo cuenta como desconexion si 142 +/- 1 mV corresponde a circuito abierto.
+        // Ninguna de estas 2 lecturas se envia por MQTT como telemetria.
+        if (canalSinSensor) {
+
+            ciclosDesconexionADC++;
+
+            if (ciclosDesconexionADC >= CICLOS_CONFIRMACION_DESCONEXION) {
+
+                sensorADCConectado = false;
+                ciclosConexionADC = 0;
+                ciclosDesconexionADC = 0;
+                avisoDesconectadoMostrado = false;
+
+                bool publicado = publicarEstadoSensorADC(
+                    "canal_en_referencia",
+                    "desconexion_confirmada_por_pullup",
+                    true
+                );
+
+                estadoADCPendienteSincronizar = !publicado;
+            }
+            else {
+                // Primera lectura en circuito abierto: se retiene sin enviar a MQTT.
+                return;
+            }
+        }
+        else {
+            ciclosDesconexionADC = 0;
+        }
+    }
+
+    else {
+
+        // Detecta reconexion incluso si el sensor entra directamente en 0 V (obstaculo enfrente).
+        if (!canalSinSensor) {
+
+            ciclosConexionADC++;
+
+            if (ciclosConexionADC >= CICLOS_CONFIRMACION_CONEXION) {
+
+                sensorADCConectado = true;
+                ciclosConexionADC = 0;
+                ciclosDesconexionADC = 0;
+                avisoDesconectadoMostrado = false;
+                ultimoVoltajeReferencia_mV = -1;
+
+                Serial.println(
+                    "[ADC] Sensor detectado en GPIO32."
+                );
+
+                bool publicado = publicarEstadoSensorADC(
+                    "canal_fuera_de_referencia",
+                    "presencia_confirmada",
+                    true
+                );
+
+                estadoADCPendienteSincronizar = !publicado;
+            }
+        }
+        else {
+            ciclosConexionADC = 0;
+        }
+    }
+
+    // ---------------------------------------------
+    // ESTADO DESCONECTADO: UN SOLO MENSAJE Y SILENCIO
+    // ---------------------------------------------
+
+    if (!sensorADCConectado) {
+
+        if (!avisoDesconectadoMostrado) {
+            Serial.print("[ADC] Canal desconectado (");
+            Serial.print(voltaje_mV);
+            Serial.print(" mV | pull-up: ");
+            Serial.print(ultimoVoltajePullUp_mV);
+            Serial.print(" mV durante ");
+            Serial.print(CICLOS_CONFIRMACION_DESCONEXION);
+            Serial.println(" lecturas).");
+            avisoDesconectadoMostrado = true;
+        }
+
+        if (
+            estadoADCPendienteSincronizar &&
+            mqttClient.connected()
+        ) {
+            bool publicado = publicarEstadoSensorADC(
+                "estado_sincronizado",
+                "sincronizacion_estado_desconectado",
+                false
+            );
+
+            if (publicado) {
+                estadoADCPendienteSincronizar = false;
+            }
+        }
+
+        return;
+    }
+
+    // ---------------------------------------------
+    // ESTADO ELECTRICAMENTE PRESENTE
+    // ---------------------------------------------
+
+    avisoDesconectadoMostrado = false;
 
     Serial.println();
     Serial.println("================================");
@@ -1610,220 +1838,19 @@ void explorarEntradasAnalogicas() {
     Serial.print(voltaje, 3);
     Serial.println(" V");
 
-    Serial.print("[ADC] Referencia desconectado: ");
-    Serial.print(
-        VOLTAJE_REFERENCIA_DESCONECTADO_MV
-    );
-    Serial.println(" mV");
-
-    // ---------------------------------------------
-    // CLASIFICACION POR BANDA DE REFERENCIA
-    // ---------------------------------------------
-
-    const int diferenciaReferencia_mV = abs(
-        voltaje_mV - VOLTAJE_REFERENCIA_DESCONECTADO_MV
-    );
-
-    const bool dentroBandaDesconexion =
-        diferenciaReferencia_mV <=
-        TOLERANCIA_REFERENCIA_DESCONECTADO_MV;
-
     Serial.print("[ADC] Referencia de desconexion: ");
     Serial.print(VOLTAJE_REFERENCIA_DESCONECTADO_MV);
     Serial.print(" +/- ");
     Serial.print(TOLERANCIA_REFERENCIA_DESCONECTADO_MV);
     Serial.println(" mV");
 
-    Serial.print("[ADC] Banda de desconexion: ");
-    Serial.println(
-        dentroBandaDesconexion ? "DENTRO" : "FUERA"
-    );
-
-    bool clasificacionInicialADC = false;
-
-    if (!estadoADCClasificado) {
-
-        // Estado inicial desconocido: se necesitan varias muestras
-        // consistentes antes de informar conectado o desconectado.
-        if (dentroBandaDesconexion) {
-
-            ciclosDesconexionADC++;
-            ciclosConexionADC = 0;
-
-            Serial.print("[ADC] Confirmando referencia de desconexion: ");
-            Serial.print(ciclosDesconexionADC);
-            Serial.print("/");
-            Serial.println(CICLOS_CONFIRMACION);
-
-            if (ciclosDesconexionADC >= CICLOS_CONFIRMACION) {
-                estadoADCClasificado = true;
-                sensorADCConectado = false;
-                clasificacionInicialADC = true;
-            }
-        }
-        else {
-
-            ciclosConexionADC++;
-            ciclosDesconexionADC = 0;
-
-            Serial.print("[ADC] Confirmando valor fuera de referencia: ");
-            Serial.print(ciclosConexionADC);
-            Serial.print("/");
-            Serial.println(CICLOS_CONFIRMACION);
-
-            if (ciclosConexionADC >= CICLOS_CONFIRMACION) {
-                estadoADCClasificado = true;
-                sensorADCConectado = true;
-                clasificacionInicialADC = true;
-            }
-        }
-
-        if (clasificacionInicialADC) {
-
-            ciclosConexionADC = 0;
-            ciclosDesconexionADC = 0;
-            estadoADCPendienteSincronizar = true;
-
-            Serial.println();
-            Serial.print("[ADC] Clasificacion inicial: ");
-            Serial.println(
-                sensorADCConectado
-                ? "FUERA DE BANDA (electronicamente presente)"
-                : "DENTRO DE BANDA (compatible con desconexion)"
-            );
-
-            // El estado inicial se publica como estado retenido, no como
-            // evento de transición: al arrancar no conocemos el estado previo.
-            if (mqttClient.connected()) {
-                bool publicado = publicarEstadoSensorADC(
-                    "estado_inicial",
-                    sensorADCConectado
-                        ? "clasificacion_inicial_fuera_de_banda"
-                        : "clasificacion_inicial_dentro_de_banda",
-                    false
-                );
-
-                estadoADCPendienteSincronizar = !publicado;
-            }
-        }
-        else {
-            Serial.println(
-                "[ADC] CLASIFICACION ELECTRICA DESCONOCIDA: esperando confirmacion."
-            );
-            Serial.println("================================");
-            return;
-        }
+    if (enReferenciaConstante) {
+        Serial.print("[ADC] Prueba pull-up: ");
+        Serial.print(ultimoVoltajePullUp_mV);
+        Serial.println(" mV (sensor activo en nivel bajo)");
     }
 
-    else if (sensorADCConectado) {
-
-        // Si está clasificado como conectado, solo se declara desconexión
-        // cuando el voltaje vuelve a la banda de referencia durante N ciclos.
-        if (dentroBandaDesconexion) {
-
-            ciclosDesconexionADC++;
-
-            Serial.print("[ADC] Confirmando desconexion por referencia: ");
-            Serial.print(ciclosDesconexionADC);
-            Serial.print("/");
-            Serial.println(CICLOS_CONFIRMACION);
-
-            if (ciclosDesconexionADC >= CICLOS_CONFIRMACION) {
-
-                sensorADCConectado = false;
-                ciclosConexionADC = 0;
-                ciclosDesconexionADC = 0;
-
-                Serial.println(
-                    "[ADC] CANAL EN BANDA DE REFERENCIA DE DESCONEXION."
-                );
-
-                bool publicado = publicarEstadoSensorADC(
-                    "canal_en_referencia",
-                    "referencia_desconexion_confirmada",
-                    true
-                );
-
-                estadoADCPendienteSincronizar = !publicado;
-            }
-        }
-        else {
-            ciclosDesconexionADC = 0;
-        }
-    }
-
-    else {
-
-        // Si está clasificado como desconectado, salir de la banda de
-        // referencia durante N ciclos permite clasificarlo como presente.
-        if (!dentroBandaDesconexion) {
-
-            ciclosConexionADC++;
-
-            Serial.print("[ADC] Confirmando salida de banda: ");
-            Serial.print(ciclosConexionADC);
-            Serial.print("/");
-            Serial.println(CICLOS_CONFIRMACION);
-
-            if (ciclosConexionADC >= CICLOS_CONFIRMACION) {
-
-                sensorADCConectado = true;
-                ciclosConexionADC = 0;
-                ciclosDesconexionADC = 0;
-
-                Serial.println(
-                    "[ADC] CANAL FUERA DE LA BANDA DE DESCONEXION."
-                );
-
-                bool publicado = publicarEstadoSensorADC(
-                    "canal_fuera_de_referencia",
-                    "fuera_de_referencia_confirmado",
-                    true
-                );
-
-                estadoADCPendienteSincronizar = !publicado;
-            }
-        }
-        else {
-            ciclosConexionADC = 0;
-        }
-    }
-
-    // Si la clasificación es desconectado, no se publica telemetría
-    // analógica como si hubiera un sensor presente.
-    if (!estadoADCClasificado || !sensorADCConectado) {
-
-        Serial.println(
-            estadoADCClasificado
-            ? "[ADC] Canal clasificado como desconectado."
-            : "[ADC] Estado de presencia desconocido."
-        );
-
-        if (
-            estadoADCClasificado &&
-            estadoADCPendienteSincronizar &&
-            mqttClient.connected()
-        ) {
-            bool publicado = publicarEstadoSensorADC(
-                "estado_sincronizado",
-                "sincronizacion_estado_desconectado",
-                false
-            );
-
-            if (publicado) {
-                estadoADCPendienteSincronizar = false;
-            }
-        }
-
-        Serial.println("================================");
-        return;
-    }
-
-    // ---------------------------------------------
-    // ESTADO ELECTRICAMENTE PRESENTE
-    // ---------------------------------------------
-
-    Serial.println("[ADC] Estado: FUERA DE LA BANDA DE DESCONEXION.");
+    Serial.println("[ADC] Estado: CONECTADO.");
     Serial.println("================================");
 
     // ---------------------------------------------
@@ -1890,7 +1917,7 @@ void explorarEntradasAnalogicas() {
 
     documento["tipo"] = "lectura_analogica";
 
-    // Valor eléctrico sin conversión a magnitud física.
+    // Valor electrico sin conversion a magnitud fisica.
     documento["valor"] = voltaje;
     documento["unidad"] = "V";
 
@@ -1912,8 +1939,6 @@ void explorarEntradasAnalogicas() {
 
     documento["variacion_adc"] = variacionADC;
 
-    // La telemetria solo se publica fuera de la banda de referencia.
-    // actividad_detectada se conserva por compatibilidad historica.
     documento["actividad_detectada"] = true;
     documento["clasificacion_electrica"] = "fuera_de_referencia";
     documento["senal_fuera_referencia"] = true;
@@ -2118,11 +2143,19 @@ void rutaEstado() {
         json += (sensorADCConectado ? "true" : "false");
     }
 
-    json += ",\"metodo_deteccion\":\"banda_referencia_analogica\"";
+    json += ",\"metodo_deteccion\":\"banda_referencia_con_pullup\"";
     json += ",\"referencia_desconectado_mV\":";
     json += String(VOLTAJE_REFERENCIA_DESCONECTADO_MV);
     json += ",\"tolerancia_referencia_mV\":";
     json += String(TOLERANCIA_REFERENCIA_DESCONECTADO_MV);
+    json += ",\"umbral_pullup_desconectado_mV\":";
+    json += String(UMBRAL_PULLUP_DESCONECTADO_MV);
+    json += ",\"voltaje_pullup_mV\":";
+    json += String(ultimoVoltajePullUp_mV);
+    json += ",\"ciclos_confirmacion_conexion\":";
+    json += String(CICLOS_CONFIRMACION_CONEXION);
+    json += ",\"ciclos_confirmacion_desconexion\":";
+    json += String(CICLOS_CONFIRMACION_DESCONEXION);
 
     json += ",\"gpio\":" + String(PIN_SENSOR_ADC);
 
@@ -2198,7 +2231,7 @@ void rutaSensores() {
 
     json += "\"mensaje\":\"GPIO32 es una entrada analogica; no representa por si sola un sensor fisico identificado\",";
 
-    // No se reportan sensores físicos confirmados.
+    // No se reportan sensores fisicos confirmados.
     json += "\"cantidad\":0,";
 
     json += "\"sensores\":[],";
@@ -2402,8 +2435,8 @@ void comprobarWiFi() {
     mqttDisponible = false;
     horaSincronizada = false;
 
-    // La pérdida de Wi-Fi/MQTT no demuestra una desconexión física.
-    // Se conserva la última clasificación local y se sincroniza al volver.
+    // La perdida de Wi-Fi/MQTT no demuestra una desconexion fisica.
+    // Se conserva la ultima clasificacion local y se sincroniza al volver.
     if (estadoADCClasificado) {
         estadoADCPendienteSincronizar = true;
     }
@@ -2447,6 +2480,8 @@ void configurarEntradasADC() {
     analogReadResolution(12);
 
     pinMode(PIN_SENSOR_ADC, INPUT);
+    rtc_gpio_pullup_dis((gpio_num_t)PIN_SENSOR_ADC);
+    rtc_gpio_pulldown_dis((gpio_num_t)PIN_SENSOR_ADC);
 
     analogSetPinAttenuation(
         PIN_SENSOR_ADC,
@@ -2457,6 +2492,15 @@ void configurarEntradasADC() {
     Serial.println("[ADC] Resolucion: 12 bits");
     Serial.println("[ADC] Interfaz: ADC1");
     Serial.println("[ADC] Frecuencia de lectura: 1 segundo");
+    Serial.print("[ADC] Referencia desconectado: ");
+    Serial.print(VOLTAJE_REFERENCIA_DESCONECTADO_MV);
+    Serial.print(" +/- ");
+    Serial.print(TOLERANCIA_REFERENCIA_DESCONECTADO_MV);
+    Serial.print(" mV (");
+    Serial.print(CICLOS_CONFIRMACION_DESCONEXION);
+    Serial.print(" lecturas constantes | pull-up >= ");
+    Serial.print(UMBRAL_PULLUP_DESCONECTADO_MV);
+    Serial.println(" mV)");
 
     Serial.println("[ADC] Deteccion de conexion habilitada.");
 
