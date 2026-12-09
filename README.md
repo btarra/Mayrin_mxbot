@@ -13,7 +13,7 @@
 - **Identificación y calibración asistida con Google Gemini:** análisis técnico de sensores a partir de evidencias eléctricas, visuales y descriptivas, junto con soporte para modelos matemáticos de conversión a magnitudes físicas.
 - **Gestión y consulta de datasheets:** indexación y extracción de información técnica desde hojas de datos en formato PDF para fundamentar las interpretaciones del agente.
 - **Visualización en pantalla OLED o indicador LED:** soporte integrado en **Heltec** para desplegar estado y mensajes/respuestas en pantalla OLED, e indicador visual por **LED integrado (`GPIO2`)** en la versión **ESP32-WROOM-32 DEVKIT V1**.
-- **Soporte multi-instancia sin editar código:** los archivos `.ino` y `.py` permanecen constantes; toda la configuración de red, identidad y aislamiento entre estaciones vive en `Python/.env` y `config.h`.
+- **Soporte multi-instancia sin editar código:** los archivos `.ino` y `.py` permanecen constantes para cambios de red o nuevas estaciones; toda la configuración de red, identidad y aislamiento entre instancias vive en `Python/.env` y `config.h`.
 
 ---
 
@@ -30,10 +30,16 @@ El repositorio incluye **dos versiones de firmware (`0.7.2`)** dentro de `Arduin
 ### Especificación eléctrica del canal estándar
 
 - **Pin estándar de adquisición:** `GPIO32` (`ADC1_CH4`, compatible con Wi-Fi activo).
-- **Referencia de sensor desconectado:** el montaje utiliza una resistencia **pulldown** (conectada a tierra / `GND`) de **47 kΩ** (código de colores: **amarillo–morado–naranja–dorado**) para mantener un voltaje constante de referencia que identifica cuando no hay un sensor conectado al canal (banda configurada en firmware: **142 mV ± 15 mV**).
-- **Voltajes comprobados por placa:**
-  - **Heltec WiFi LoRa 32 V2:** mantiene un voltaje constante de **142 mV**.
-  - **ESP32-WROOM-32 DEVKIT V1:** ya comprobado con la misma resistencia pulldown de **47 kΩ**; mantiene un voltaje constante de **147 mV**, dentro de la banda de tolerancia del firmware (`127 mV` a `157 mV`), por lo que funciona directamente sin modificar `VOLTAJE_REFERENCIA_DESCONECTADO_MV` en el `.ino`.
+- **Resistencia pulldown de referencia:** el montaje utiliza una resistencia **pulldown** (conectada a tierra / `GND`) de **47 kΩ** (código de colores: **amarillo–morado–naranja–dorado**) para fijar el canal en el piso de calibración del ADC del ESP32 cuando no hay un sensor conectado.
+- **Detección de desconexión por banda estricta + prueba de impedancia (`banda_referencia_con_pullup`):**
+  - **Banda de referencia:** tolerancia estricta de **± 1 mV** respecto al piso de la placa y señal plana (`MAX_VARIACION_ADC_DESCONECTADO = 2` LSB).
+  - **Prueba automática de pull-up interno (`driver/rtc_io.h`):** cuando una lectura cae en la banda de referencia, el ESP32 activa durante unos milisegundos su resistencia **pull-up interna (~45 kΩ)** y compara la lectura contra `UMBRAL_PULLUP_DESCONECTADO_MV` (**1000 mV**):
+    - **Canal desconectado (circuito abierto):** el divisor entre el pull-up interno (~45 kΩ) y la pulldown externa (47 kΩ) eleva el voltaje por encima de `1000 mV` (típicamente `~1500–1800 mV`).
+    - **Sensor conectado en nivel bajo (`LOW` / `~0 V`):** sensores con salida activa en bajo (como el módulo infrarrojo **FC-51** con comparador LM393 al detectar un obstáculo) mantienen `GPIO32` anclado a `GND` (`< 400 mV` incluso con pull-up activo), evitando falsas desconexiones.
+  - **Confirmación y silencio en desconexión:** se requieren **3 lecturas consecutivas (~3 s)** para confirmar conexión y **2 lecturas consecutivas constantes (~2 s)** en circuito abierto para confirmar desconexión. Ninguna de esas 2 lecturas se publica como telemetría por MQTT y, una vez desconectado, el Monitor Serie imprime un único aviso (`[ADC] Canal desconectado (...)`) y permanece en silencio hasta detectar un sensor.
+- **Voltajes de referencia comprobados por placa:**
+  - **Heltec WiFi LoRa 32 V2:** mantiene un piso constante de **142 mV** (`VOLTAJE_REFERENCIA_DESCONECTADO_MV = 142` por defecto).
+  - **ESP32-WROOM-32 DEVKIT V1:** con la misma resistencia pulldown de **47 kΩ**, se ha comprobado un piso constante de **147 mV**. Debido a que la tolerancia actual es estricta (**± 1 mV**), al cargar `Mayrin_WROOM.ino` verifica el voltaje en vacío en el Monitor Serie y ajusta `#define VOLTAJE_REFERENCIA_DESCONECTADO_MV` al piso exacto de tu placa (por ejemplo `147`) si difiere de `142`.
 
 ---
 
@@ -180,6 +186,7 @@ Instala primero el paquete de tarjetas **esp32** (*Espressif Systems*) desde el 
 - `WebServer.h`
 - `ESPmDNS.h`
 - `Wire.h` *(solo en `Mayrin_Heltec`)*
+- `driver/rtc_io.h` *(control del pull-up interno en `GPIO32` para detección de canal abierto)*
 - Cabeceras estándar del entorno ESP32/C (`time.h`, `stdlib.h`, `string.h`, `esp_system.h`)
 
 > **Nota de cambios en Firmware `0.7.2`:** ya no se utilizan `WiFiClient.h` ni `HTTPClient.h`, pues se eliminaron las consultas HTTP salientes hacia Mayrin Core. Asimismo, `Mayrin_WROOM` no requiere librerías OLED ni I2C.
@@ -188,7 +195,7 @@ Instala primero el paquete de tarjetas **esp32** (*Espressif Systems*) desde el 
 
 Dentro de cada referencia de placa (`Arduino IDE/Mayrin_Heltec/` y `Arduino IDE/Mayrin_WROOM/`), el archivo `.ino` está organizado dentro de una subcarpeta con su mismo nombre (`Mayrin_Heltec/Mayrin_Heltec.ino` y `Mayrin_WROOM/Mayrin_WROOM.ino`), mientras que `config.h` y `hivemq_ca.h` se encuentran en la carpeta padre de la placa:
 
-1. **Archivo `.ino`:** lógica fija del firmware (`0.7.2`). No necesita editarse al cambiar de red o añadir más agentes.
+1. **Archivo `.ino`:** lógica principal del firmware (`0.7.2`). No necesita editarse al cambiar de red o añadir más agentes (solo ajusta `VOLTAJE_REFERENCIA_DESCONECTADO_MV` si el piso ADC en vacío de tu placa difiere de `142 mV`, por ejemplo `147` en algunas DevKit V1).
 2. **`config.h`:** plantilla de configuración donde colocas tus credenciales locales de Wi-Fi, `DEVICE_ID`, `SUFIJO_INSTANCIA` y tópicos MQTT. No subas tus contraseñas reales a repositorios públicos.
 3. **`hivemq_ca.h`:** certificado raíz público (CA) para validar la conexión TLS con `broker.hivemq.com:8883`. Es exactamente el mismo archivo para `Mayrin_Heltec` y `Mayrin_WROOM` (no contiene contraseñas ni claves privadas).
 
@@ -207,7 +214,7 @@ Dentro de cada referencia de placa (`Arduino IDE/Mayrin_Heltec/` y `Arduino IDE/
    - **Regla de `MQTT_CLIENT_ID`:** debe ser único por cada conexión activa al bróker (distinto al de `Python/.env` y distinto entre placas).
    - **No requiere configuración:** ya no existen `CORE_HOST`, `CORE_PORT` ni `DEVICE_TOKEN` en `config.h`. Los tópicos base conservan la ruta `/heltec/` en ambas versiones para funcionar directamente con `Python/.env` sin cambios adicionales.
 4. Abre el archivo `.ino` desde **Arduino IDE** (**Archivo → Abrir...**). Verifica que en la parte superior aparezcan las pestañas del `.ino`, `config.h` y `hivemq_ca.h`, selecciona la placa y el puerto COM/serial correspondiente, y carga el programa.
-5. Abre el **Monitor Serie** a `115200` baudios para verificar la conexión Wi-Fi, la sincronización NTP, el enlace MQTT TLS y la lectura de voltaje en `GPIO32`.
+5. Abre el **Monitor Serie** a `115200` baudios para verificar la conexión Wi-Fi, la sincronización NTP, el enlace MQTT TLS, la lectura de voltaje en `GPIO32` y el valor de la prueba de `pull-up` sin sensor conectado.
 
 ---
 
@@ -242,9 +249,9 @@ Esta sección describe el propósito técnico de cada componente del repositorio
 
 | Carpeta / Archivo | Función dentro del sistema |
 | :--- | :--- |
-| **`Mayrin_Heltec/Mayrin_Heltec/Mayrin_Heltec.ino`** | Firmware `0.7.2` para **Heltec WiFi LoRa 32 V2**, alojado en su subcarpeta homónima. Adquiere lecturas analógicas en `GPIO32` (`heltec_gpio32_adc`), clasifica presencia/desconexión respecto a la referencia de 142 mV (con pulldown de 47 kΩ), se comunica 100% por MQTT + TLS, expone diagnóstico HTTP local y despliega estado y mensajes en la pantalla OLED integrada. |
-| **`Mayrin_WROOM/Mayrin_WROOM/Mayrin_WROOM.ino`** | Firmware `0.7.2` para **ESP32-WROOM-32 DEVKIT V1**, alojado en su subcarpeta homónima. Implementa la adquisición en `GPIO32` (`esp32_gpio32_adc`), clasificación de estado de canal (comprobada en 147 mV con la resistencia pulldown de 47 kΩ, dentro de la banda de 142 mV ± 15 mV), diagnóstico HTTP local y comunicación 100% MQTT + TLS sin controlador OLED, usando el LED integrado (`GPIO2`) como indicador de estado. |
-| **`config.h`** | Plantilla pública de configuración (ubicada en `Mayrin_Heltec/` y `Mayrin_WROOM/`; debe copiarse junto al `.ino` antes de compilar) que centraliza Wi-Fi, `SUFIJO_INSTANCIA`, `DEVICE_ID`, `MDNS_HOST`, `MQTT_CLIENT_ID` y los tópicos MQTT para mantener el `.ino` sin cambios. |
+| **`Mayrin_Heltec/Mayrin_Heltec/Mayrin_Heltec.ino`** | Firmware `0.7.2` para **Heltec WiFi LoRa 32 V2**, alojado en su subcarpeta homónima. Adquiere lecturas analógicas en `GPIO32` (`heltec_gpio32_adc`), clasifica presencia/desconexión mediante banda estricta (`142 mV ± 1 mV`, 2 lecturas constantes sin envío a MQTT y aviso único en Monitor Serie) más prueba de pull-up interno (`driver/rtc_io.h`, umbral `1000 mV`) para diferenciar circuito abierto de sensores activos en bajo (`LOW`), se comunica 100% por MQTT + TLS, expone diagnóstico HTTP local y despliega estado y mensajes en la pantalla OLED integrada. |
+| **`Mayrin_WROOM/Mayrin_WROOM/Mayrin_WROOM.ino`** | Firmware `0.7.2` para **ESP32-WROOM-32 DEVKIT V1**, alojado en su subcarpeta homónima. Implementa la misma adquisición en `GPIO32` (`esp32_gpio32_adc`) y clasificación por banda estricta (`± 1 mV`, 2 lecturas constantes) con prueba de pull-up interno (`driver/rtc_io.h`, umbral `1000 mV`) —ajustando `VOLTAJE_REFERENCIA_DESCONECTADO_MV` al piso exacto de la placa (p. ej. `147` mV comprobados con pulldown de 47 kΩ)—, diagnóstico HTTP local y comunicación 100% MQTT + TLS sin controlador OLED, usando el LED integrado (`GPIO2`) como indicador de estado. |
+| **`config.h`** | Plantilla pública de configuración (ubicada en `Mayrin_Heltec/` y `Mayrin_WROOM/`; debe copiarse junto al `.ino` antes de compilar) que centraliza Wi-Fi, `SUFIJO_INSTANCIA`, `DEVICE_ID`, `MDNS_HOST`, `MQTT_CLIENT_ID` y los tópicos MQTT para mantener el `.ino` sin cambios de red. |
 | **`hivemq_ca.h`** | Certificado raíz público (CA) compartido por ambas placas (debe colocarse junto al `.ino` antes de compilar) para validar la conexión cifrada TLS con HiveMQ en el puerto `8883`. |
 
 ---
