@@ -1190,28 +1190,50 @@ class TelegramManager:
     # MOTOR DE CONVERSIÓN FÍSICA Y ESTADO DEL SENSOR ACTIVO
     # --------------------------------------------------
 
+    def _hay_presencia_fisica_activa(self):
+        """
+        Devuelve True únicamente si el controlador o SensorManager confirman
+        presencia física actual en el canal (nunca por telemetría residual).
+        """
+        estado = self._sincronizar_estado_conexion_desde_manager()
+        return bool(
+            isinstance(estado, dict)
+            and estado.get("presencia_fisica_detectada") is True
+        )
+
     def _opcion_tiempo_real_disponible(self):
         """
-        Tiempo real exige conexión, identidad física confirmada y conversión validada.
+        Tiempo real exige presencia física activa, conexión, identidad física
+        confirmada y conversión validada.
         """
+        if not self._hay_presencia_fisica_activa():
+            return False
+
         with self.lock:
             activo = copy.deepcopy(self.sensor_activo)
 
         sensor_id = str(activo.get("sensor_id") or "").strip()
-        return bool(
+        modelo = activo.get("modelo_conversion")
+        if not (
             activo.get("conectado")
             and sensor_id
             and self._identificacion_fisica_confirmada(sensor_id)
             and activo.get("identificacion_confirmada")
             and activo.get("conversion_lista")
-            and isinstance(activo.get("modelo_conversion"), dict)
-        )
+            and isinstance(modelo, dict)
+        ):
+            return False
+        valido, _ = self._validar_modelo_conversion(modelo)
+        return bool(valido)
 
     def _conversion_experimental_disponible(self):
         """
-        Permite convertir telemetría reciente del canal sin afirmar que exista
-        identidad o conexión física confirmada.
+        Permite convertir telemetría reciente del canal únicamente cuando existe
+        presencia física activa, sin afirmar identidad confirmada.
         """
+        if not self._hay_presencia_fisica_activa():
+            return False
+
         with self.lock:
             activo = copy.deepcopy(self.sensor_activo)
 
@@ -7985,7 +8007,20 @@ class TelegramManager:
 
         if opcion == "7":
 
-            if not self._conversion_experimental_disponible():
+            if not self._hay_presencia_fisica_activa():
+                self.monitoreo_usuarios.discard(usuario_id)
+                await self._responder_telegram(
+                    update,
+                    "⚠️ No hay ningún sensor físico conectado en este momento. "
+                    "El monitoreo en tiempo real permanece suspendido hasta que "
+                    "conectes nuevamente un sensor.",
+                    parse_mode=ParseMode.HTML
+                )
+                return
+
+            verificado = self._opcion_tiempo_real_disponible()
+            experimental = self._conversion_experimental_disponible()
+            if not (verificado or experimental):
                 self.monitoreo_usuarios.discard(usuario_id)
                 await self._responder_telegram(
                     update,
@@ -8002,7 +8037,6 @@ class TelegramManager:
                 )
                 return
 
-            verificado = self._opcion_tiempo_real_disponible()
             with self.lock:
                 modelo = copy.deepcopy(self.sensor_activo.get("modelo_conversion"))
                 referencia = str(self.sensor_activo.get("referencia") or "Canal ADC")
