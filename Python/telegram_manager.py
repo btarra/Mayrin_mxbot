@@ -4381,17 +4381,56 @@ class TelegramManager:
             if not isinstance(datos_conexion, dict):
                 datos_conexion = {}
 
+            datos_top = datos_sensor if isinstance(datos_sensor, dict) else {}
             presente_reportado = datos_conexion.get("sensor_presente")
+            if not isinstance(presente_reportado, bool):
+                presente_reportado = datos_conexion.get("presencia_fisica_detectada")
+            if not isinstance(presente_reportado, bool):
+                presente_reportado = datos_top.get("presencia_fisica_detectada")
+            if not isinstance(presente_reportado, bool):
+                presente_reportado = datos_top.get("sensor_presente")
+
             conectado_reportado = datos_conexion.get("conectado")
+            if not isinstance(conectado_reportado, bool):
+                conectado_reportado = datos_top.get("conectado")
+
             estado_reportado = self._normalizar(
                 datos_conexion.get("estado_conexion")
                 or datos_conexion.get("estado_deteccion")
                 or datos_conexion.get("estado")
+                or datos_top.get("estado_conexion")
+                or datos_top.get("estado_deteccion")
+                or datos_top.get("estado")
                 or ""
             )
+
+            canal_objetivo = str(
+                datos_top.get("channel_id")
+                or datos_top.get("canal_id")
+                or datos_top.get("canal")
+                or sensor_anterior.get("channel_id")
+                or sensor_anterior.get("canal_id")
+                or ""
+            ).strip()
+            canal_presencia = str(
+                (self.datos_presencia_sensor or {}).get("channel_id")
+                or (self.datos_presencia_sensor or {}).get("canal_id")
+                or (self.datos_presencia_sensor or {}).get("canal")
+                or ""
+            ).strip()
+            presencia_controlador_activa = bool(
+                self.presencia_sensor_controlador
+                and (
+                    not canal_objetivo
+                    or not canal_presencia
+                    or canal_objetivo == canal_presencia
+                )
+            )
+
             conexion_confirmada_por_estado = (
                 presente_reportado is True
                 or conectado_reportado is True
+                or presencia_controlador_activa
                 or estado_reportado in {"conectado", "presente", "activo", "online"}
             )
 
@@ -5609,12 +5648,157 @@ class TelegramManager:
                     )
                     return True
 
-                with self.lock:
-                    flujo["sensor_id"] = sensor_id_seleccionado
-
                 consulta_documental = str(
                     sensor_seleccionado.get("referencia") or ""
                 ).strip()
+
+                datos_actuales_reg = copy.deepcopy(flujo.get("datos_sensor") or {})
+                datos_conn_reg = (
+                    datos_actuales_reg.get("datos_conexion")
+                    if isinstance(datos_actuales_reg.get("datos_conexion"), dict)
+                    else {}
+                )
+                device_id_vinc, channel_id_vinc = self._resolver_canal_experimental({
+                    "device_id": (
+                        flujo.get("device_id")
+                        or datos_actuales_reg.get("device_id")
+                        or datos_actuales_reg.get("dispositivo_id")
+                        or datos_actuales_reg.get("nodo")
+                    ),
+                    "channel_id": (
+                        flujo.get("channel_id")
+                        or flujo.get("canal_id")
+                        or datos_actuales_reg.get("channel_id")
+                        or datos_actuales_reg.get("canal_id")
+                        or datos_actuales_reg.get("canal")
+                    ),
+                    "datos_conexion": datos_conn_reg,
+                })
+
+                recuperadas_vinc = []
+                asociacion_ok = False
+                sm_vinc = self._obtener_sensor_manager()
+                if sm_vinc is not None and device_id_vinc and channel_id_vinc:
+                    try:
+                        if callable(getattr(sm_vinc, "asociar_sensor_a_canal", None)):
+                            await asyncio.to_thread(
+                                sm_vinc.asociar_sensor_a_canal,
+                                device_id_vinc,
+                                channel_id_vinc,
+                                sensor_id_seleccionado,
+                            )
+                            asociacion_ok = True
+                        if asociacion_ok and callable(getattr(sm_vinc, "recuperar_lecturas_sin_asignar", None)):
+                            recuperadas_vinc = await asyncio.to_thread(
+                                sm_vinc.recuperar_lecturas_sin_asignar,
+                                sensor_id_seleccionado,
+                                device_id_vinc,
+                                channel_id_vinc,
+                            ) or []
+                    except Exception:
+                        self.logger.exception(
+                            "No se pudo asociar el sensor registrado %s a %s/%s.",
+                            sensor_id_seleccionado,
+                            device_id_vinc,
+                            channel_id_vinc,
+                        )
+
+                with self.lock:
+                    presencia_viva = bool(
+                        self.presencia_sensor_controlador
+                        or datos_actuales_reg.get("presencia_fisica_detectada") is True
+                        or datos_actuales_reg.get("sensor_presente") is True
+                        or datos_actuales_reg.get("conectado") is True
+                        or datos_conn_reg.get("presencia_fisica_detectada") is True
+                        or datos_conn_reg.get("sensor_presente") is True
+                        or datos_conn_reg.get("conectado") is True
+                    )
+                    datos_actuales_reg.update({
+                        "sensor_id": sensor_id_seleccionado,
+                        "device_id": device_id_vinc,
+                        "dispositivo_id": device_id_vinc,
+                        "channel_id": channel_id_vinc,
+                        "canal_id": channel_id_vinc,
+                        "identidad_confirmada": True,
+                        "datos_conexion": {
+                            **datos_conn_reg,
+                            "device_id": device_id_vinc,
+                            "channel_id": channel_id_vinc,
+                            "canal_id": channel_id_vinc,
+                            "sensor_presente": presencia_viva,
+                            "conectado": presencia_viva,
+                            "presencia_fisica_detectada": presencia_viva,
+                        },
+                    })
+                    flujo["sensor_id"] = sensor_id_seleccionado
+                    flujo["device_id"] = device_id_vinc
+                    flujo["channel_id"] = channel_id_vinc
+                    flujo["canal_id"] = channel_id_vinc
+                    flujo["datos_sensor"] = datos_actuales_reg
+                    flujo["identidad_confirmada"] = True
+
+                    contexto_anterior = (
+                        str(self.sensor_activo.get("device_id") or "").strip(),
+                        str(self.sensor_activo.get("channel_id") or self.sensor_activo.get("canal_id") or "").strip(),
+                    )
+                    if contexto_anterior != (device_id_vinc, channel_id_vinc):
+                        self.sensor_activo["ultima_lectura_raw"] = None
+                        self.sensor_activo["ultima_unidad_raw"] = ""
+                        self.sensor_activo["ultima_lectura_fecha"] = None
+                        self.sensor_activo["origen_ultima_lectura"] = ""
+
+                    self.sensor_activo.update({
+                        "conectado": presencia_viva,
+                        "sensor_id": sensor_id_seleccionado,
+                        "device_id": device_id_vinc,
+                        "channel_id": channel_id_vinc,
+                        "canal_id": channel_id_vinc,
+                        "identificacion_confirmada": True,
+                        "referencia": consulta_documental,
+                        "fabricante": str(sensor_seleccionado.get("fabricante") or "").strip(),
+                        "datos_sensor": copy.deepcopy(datos_actuales_reg),
+                    })
+                    if presencia_viva:
+                        self.estados_conexion_sensores[sensor_id_seleccionado] = "conectado"
+
+                if asociacion_ok and sm_vinc is not None and callable(getattr(sm_vinc, "obtener_ultima_lectura", None)):
+                    try:
+                        ultima_rec = await asyncio.to_thread(
+                            sm_vinc.obtener_ultima_lectura,
+                            sensor_id_seleccionado,
+                            device_id_vinc,
+                            channel_id_vinc,
+                        )
+                        if isinstance(ultima_rec, dict) and ultima_rec.get("valor") is not None:
+                            with self.lock:
+                                self.sensor_activo["ultima_lectura_raw"] = ultima_rec.get("valor")
+                                self.sensor_activo["ultima_unidad_raw"] = str(ultima_rec.get("unidad") or "")
+                                self.sensor_activo["ultima_lectura_fecha"] = ultima_rec.get("fecha")
+                                self.sensor_activo["origen_ultima_lectura"] = (
+                                    "recuperada"
+                                    if isinstance(ultima_rec.get("metadata"), dict)
+                                    and ultima_rec["metadata"].get("lectura_recuperada")
+                                    else "historial"
+                                )
+                    except Exception:
+                        self.logger.exception(
+                            "No se pudo sincronizar la última lectura del sensor registrado %s.",
+                            sensor_id_seleccionado,
+                        )
+
+                if asociacion_ok:
+                    detalle_vinc = (
+                        f"🔗 Canal físico vinculado: <code>{html.escape(device_id_vinc)} / {html.escape(channel_id_vinc)}</code>."
+                        + (
+                            f" Se recuperaron <b>{len(recuperadas_vinc)}</b> lectura(s) pendiente(s)."
+                            if recuperadas_vinc else ""
+                        )
+                    )
+                    await self._responder_telegram(
+                        update,
+                        detalle_vinc,
+                        parse_mode=ParseMode.HTML,
+                    )
 
             else:
                 await self._responder_telegram(
