@@ -1330,6 +1330,40 @@ class SensorManager:
                 return None
             return copy.deepcopy(asociacion)
 
+    def desasociar_canal(self, dispositivo_id, canal_id):
+        """Elimina la vinculación física activa del canal sin borrar fichas ni historial."""
+        dispositivo = self._normalizar_identificador(dispositivo_id)
+        canal = self._normalizar_identificador(canal_id)
+        if not dispositivo or not canal:
+            return None
+        clave = self._clave_asociacion_canal(dispositivo, canal)
+        with self.lock:
+            anterior = copy.deepcopy(self.asociaciones_canales.pop(clave, None))
+            if anterior is not None:
+                try:
+                    self._guardar_estados()
+                except Exception:
+                    self.asociaciones_canales[clave] = anterior
+                    raise
+        return anterior
+
+    def desasociar_canal(self, dispositivo_id, canal_id):
+        """Elimina la vinculaci?n f?sica activa del canal sin borrar fichas ni historial."""
+        dispositivo = self._normalizar_identificador(dispositivo_id)
+        canal = self._normalizar_identificador(canal_id)
+        if not dispositivo or not canal:
+            return None
+        clave = self._clave_asociacion_canal(dispositivo, canal)
+        with self.lock:
+            anterior = copy.deepcopy(self.asociaciones_canales.pop(clave, None))
+            if anterior is not None:
+                try:
+                    self._guardar_estados()
+                except Exception:
+                    self.asociaciones_canales[clave] = anterior
+                    raise
+        return anterior
+
     def obtener_estado_canal(self, dispositivo_id, canal_id):
         dispositivo = self._normalizar_identificador(dispositivo_id)
         canal = self._normalizar_identificador(canal_id)
