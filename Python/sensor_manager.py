@@ -1339,6 +1339,24 @@ class SensorManager:
         clave = self._clave_asociacion_canal(dispositivo, canal)
         with self.lock:
             anterior = copy.deepcopy(self.asociaciones_canales.pop(clave, None))
+            clave_estado_canal = f"canal:{dispositivo}::{canal}"
+            if clave_estado_canal in self.estados_sensores and isinstance(
+                self.estados_sensores[clave_estado_canal], dict
+            ):
+                self.estados_sensores[clave_estado_canal]["presente"] = False
+                self.estados_sensores[clave_estado_canal]["sensor_presente"] = False
+                self.estados_sensores[clave_estado_canal]["conectado"] = False
+                self.estados_sensores[clave_estado_canal]["presencia_fisica_detectada"] = False
+                self.estados_sensores[clave_estado_canal].pop("sensor_id", None)
+
+            sid_asociado = str((anterior or {}).get("sensor_id") or "").strip()
+            if sid_asociado and sid_asociado in self.estados_sensores and isinstance(
+                self.estados_sensores[sid_asociado], dict
+            ):
+                self.estados_sensores[sid_asociado]["presente"] = False
+                self.estados_sensores[sid_asociado]["sensor_presente"] = False
+                self.estados_sensores[sid_asociado]["conectado"] = False
+
             if anterior is not None:
                 try:
                     self._guardar_estados()
@@ -1347,22 +1365,45 @@ class SensorManager:
                     raise
         return anterior
 
-    def desasociar_canal(self, dispositivo_id, canal_id):
-        """Elimina la vinculaci?n f?sica activa del canal sin borrar fichas ni historial."""
-        dispositivo = self._normalizar_identificador(dispositivo_id)
-        canal = self._normalizar_identificador(canal_id)
-        if not dispositivo or not canal:
-            return None
-        clave = self._clave_asociacion_canal(dispositivo, canal)
+    def desasociar_sensor(self, sensor_id):
+        """Elimina cualquier asociación de canal activa vinculada a un sensor_id físico."""
+        sid = self._normalizar_sensor_id_fisico(sensor_id) or str(sensor_id or "").strip()
+        if not sid:
+            return []
+        eliminadas = []
         with self.lock:
-            anterior = copy.deepcopy(self.asociaciones_canales.pop(clave, None))
-            if anterior is not None:
+            respaldo = copy.deepcopy(self.asociaciones_canales)
+            for clave, asoc in list(self.asociaciones_canales.items()):
+                if not isinstance(asoc, dict):
+                    continue
+                sid_asoc = str(asoc.get("sensor_id") or "").strip()
+                if sid_asoc == sid:
+                    eliminadas.append(copy.deepcopy(self.asociaciones_canales.pop(clave)))
+                    disp = self._normalizar_identificador(asoc.get("device_id") or asoc.get("dispositivo_id"))
+                    canal = self._normalizar_identificador(asoc.get("channel_id") or asoc.get("canal_id"))
+                    if disp and canal:
+                        clave_estado_canal = f"canal:{disp}::{canal}"
+                        if clave_estado_canal in self.estados_sensores and isinstance(
+                            self.estados_sensores[clave_estado_canal], dict
+                        ):
+                            self.estados_sensores[clave_estado_canal]["presente"] = False
+                            self.estados_sensores[clave_estado_canal]["sensor_presente"] = False
+                            self.estados_sensores[clave_estado_canal]["conectado"] = False
+                            self.estados_sensores[clave_estado_canal]["presencia_fisica_detectada"] = False
+                            self.estados_sensores[clave_estado_canal].pop("sensor_id", None)
+
+            if sid in self.estados_sensores and isinstance(self.estados_sensores[sid], dict):
+                self.estados_sensores[sid]["presente"] = False
+                self.estados_sensores[sid]["sensor_presente"] = False
+                self.estados_sensores[sid]["conectado"] = False
+
+            if eliminadas:
                 try:
                     self._guardar_estados()
                 except Exception:
-                    self.asociaciones_canales[clave] = anterior
+                    self.asociaciones_canales = respaldo
                     raise
-        return anterior
+        return eliminadas
 
     def obtener_estado_canal(self, dispositivo_id, canal_id):
         dispositivo = self._normalizar_identificador(dispositivo_id)
