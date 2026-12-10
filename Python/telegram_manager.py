@@ -566,6 +566,50 @@ class TelegramManager:
 
         return coincidencias[0] if len(coincidencias) == 1 else None
 
+    def _limpiar_vinculo_mqtt_sensor(self, sensor_id):
+        """
+        Elimina el id_candidato_mqtt asociado a un sensor tras su desconexión
+        para que futuras reconexiones en el mismo puerto no hereden su identidad.
+        """
+        sid_objetivo = str(sensor_id or "").strip()
+        if not sid_objetivo:
+            return False
+
+        identificador = self._obtener_identificador_sensores()
+        if identificador is None:
+            return False
+
+        modificado = False
+        try:
+            registros = identificador.obtener_identificaciones()
+            if isinstance(registros, dict):
+                for sid_reg, registro in registros.items():
+                    if str(sid_reg).strip() != sid_objetivo or not isinstance(registro, dict):
+                        continue
+                    confirmacion = registro.get("identificacion_confirmada")
+                    datos = confirmacion.get("datos") if isinstance(confirmacion, dict) else None
+                    if isinstance(datos, dict) and "id_candidato_mqtt" in datos:
+                        datos.pop("id_candidato_mqtt", None)
+                        modificado = True
+
+            if modificado:
+                for metodo_guardar in (
+                    "_guardar_identificaciones",
+                    "_guardar_datos",
+                    "guardar_identificaciones",
+                    "guardar",
+                ):
+                    fn = getattr(identificador, metodo_guardar, None)
+                    if callable(fn):
+                        fn()
+                        break
+        except Exception:
+            self.logger.exception(
+                "No se pudo limpiar el vínculo MQTT del sensor %s tras desconexión.",
+                sid_objetivo,
+            )
+        return modificado
+
     def _obtener_ficha_sensor(self, sensor_id, pin=None):
         """
         Obtiene únicamente una ficha vinculada explícitamente a la unidad física.
@@ -3083,37 +3127,96 @@ class TelegramManager:
         # --------------------------------------------------
 
         elif tipo in {"sensor_canal_desconectado", "sensor_canal_ausente"} and not sensor_id_normalizado:
+            clave_canal = str(
+                evento.get("channel_id")
+                or evento.get("canal_id")
+                or evento.get("canal")
+                or self.sensor_activo.get("channel_id")
+                or self.sensor_activo.get("canal_id")
+                or "canal_sin_id"
+            ).strip()
+            disp_canal = str(
+                evento.get("device_id")
+                or evento.get("dispositivo_id")
+                or evento.get("nodo")
+                or self.sensor_activo.get("device_id")
+                or self.sensor_activo.get("dispositivo_id")
+                or dispositivo_id
+                or ""
+            ).strip()
+
             with self.lock:
-                if (
-                    not self.presencia_sensor_controlador
-                    and not self.sensor_activo.get("conectado")
-                ):
-                    return
+                sid_previo = str(self.sensor_activo.get("sensor_id") or "").strip()
+                tenia_estado_activo = (
+                    self.presencia_sensor_controlador
+                    or bool(self.sensor_activo.get("conectado"))
+                    or bool(sid_previo)
+                    or self.ultimo_sensor_confirmado is not None
+                )
                 self.presencia_sensor_controlador = False
                 self.datos_presencia_sensor = {}
                 self.usuarios_aviso_sensor_conectado.clear()
-                # Suspender datos en vivo sin borrar identidad, ficha ni calibración.
+                self.ultimo_sensor_confirmado = None
+
+                # Limpiar vinculación activa sin borrar fichas ni historial.
                 self.sensor_activo["conectado"] = False
+                self.sensor_activo["sensor_id"] = ""
+                self.sensor_activo["referencia"] = ""
+                self.sensor_activo["fabricante"] = ""
+                self.sensor_activo["channel_id"] = ""
+                self.sensor_activo["canal_id"] = ""
+                self.sensor_activo["device_id"] = ""
+                self.sensor_activo["dispositivo_id"] = ""
+                self.sensor_activo["identificacion_confirmada"] = False
+                self.sensor_activo["conversion_lista"] = False
+                self.sensor_activo["modelo_conversion"] = None
+                self.sensor_activo["datos_sensor"] = {}
+
                 usuarios_en_vivo = list(self.monitoreo_usuarios)
                 self.monitoreo_usuarios.clear()
                 self.esperando_confirmacion_tiempo_real.clear()
-                clave_canal = str(
-                    evento.get("channel_id")
-                    or evento.get("canal_id")
-                    or evento.get("canal")
-                    or "canal_sin_id"
-                ).strip()
+
                 self.estados_conexion_sensores[f"canal:{clave_canal}"] = "desconectado"
+                if sid_previo:
+                    self.estados_conexion_sensores.pop(sid_previo, None)
+
                 for uid, flujo in list(self.flujos_confirmacion_sensor.items()):
                     if isinstance(flujo, dict):
                         self.flujos_confirmacion_sensor.pop(uid, None)
+
+            sm_desv = self._obtener_sensor_manager()
+            if sm_desv is not None:
+                if disp_canal and clave_canal and clave_canal != "canal_sin_id" and callable(
+                    getattr(sm_desv, "desasociar_canal", None)
+                ):
+                    try:
+                        sm_desv.desasociar_canal(disp_canal, clave_canal)
+                    except Exception:
+                        self.logger.exception(
+                            "No se pudo desvincular el canal %s/%s tras desconexión de canal.",
+                            disp_canal,
+                            clave_canal,
+                        )
+                if sid_previo and callable(getattr(sm_desv, "desasociar_sensor", None)):
+                    try:
+                        sm_desv.desasociar_sensor(sid_previo)
+                    except Exception:
+                        self.logger.exception(
+                            "No se pudo desvincular el sensor %s tras desconexión de canal.",
+                            sid_previo,
+                        )
+            if sid_previo:
+                self._limpiar_vinculo_mqtt_sensor(sid_previo)
+
+            if not tenia_estado_activo and not usuarios_en_vivo:
+                return
 
             enviar_menu_base = bool(usuarios_en_vivo)
             mensaje_html = (
                 "🔌 <b>El controlador dejó de detectar el sensor</b>\n\n"
                 f"• <b>Canal:</b> <code>{html.escape(clave_canal)}</code>\n"
-                "La presencia física dejó de estar activa. Si lo conectas nuevamente, "
-                "te avisaré para que puedas revisarlo."
+                "La presencia física dejó de estar activa y el canal quedó libre. "
+                "Si conectas un sensor nuevamente, te avisaré para identificarlo."
             )
 
         # --------------------------------------------------
@@ -3149,9 +3252,13 @@ class TelegramManager:
                 disp_desvincular = str(
                     evento.get("device_id")
                     or evento.get("dispositivo_id")
+                    or evento.get("nodo")
                     or datos_sensor.get("device_id")
                     or datos_sensor.get("dispositivo_id")
+                    or datos_sensor.get("nodo")
                     or self.sensor_activo.get("device_id")
+                    or self.sensor_activo.get("dispositivo_id")
+                    or dispositivo_id
                     or ""
                 ).strip()
                 canal_desvincular = str(
@@ -3162,22 +3269,43 @@ class TelegramManager:
                     or datos_sensor.get("canal_id")
                     or datos_sensor.get("canal")
                     or self.sensor_activo.get("channel_id")
+                    or self.sensor_activo.get("canal_id")
                     or ""
                 ).strip()
 
-                if mismo_sensor_activo:
+                if canal_desvincular:
+                    self.estados_conexion_sensores[f"canal:{canal_desvincular}"] = "desconectado"
+
+                ultimo_id = str(
+                    (self.ultimo_sensor_confirmado or {}).get("sensor_id") or ""
+                ).strip()
+                if (
+                    mismo_sensor_activo
+                    or (
+                        ultimo_id
+                        and self._normalizar_id_sensor(ultimo_id) == sensor_id_normalizado
+                    )
+                ):
+                    self.ultimo_sensor_confirmado = None
+
+                if mismo_sensor_activo or not sensor_activo_id_normalizado:
 
                     nombre_previo = (
                         self.sensor_activo.get("referencia")
+                        or datos_sensor.get("referencia")
                         or sensor_id
                     )
 
-                    # Se conservan ficha, calibracion y documentacion en memoria,
-                    # pero se desvincula el canal fisico para exigir nueva confirmacion.
+                    # Se conservan ficha, calibración y documentación en memoria,
+                    # pero se desvincula el canal físico para exigir nueva confirmación.
                     self.sensor_activo["conectado"] = False
                     self.sensor_activo["sensor_id"] = ""
                     self.sensor_activo["referencia"] = ""
                     self.sensor_activo["fabricante"] = ""
+                    self.sensor_activo["channel_id"] = ""
+                    self.sensor_activo["canal_id"] = ""
+                    self.sensor_activo["device_id"] = ""
+                    self.sensor_activo["dispositivo_id"] = ""
                     self.sensor_activo["identificacion_confirmada"] = False
                     self.sensor_activo["conversion_lista"] = False
                     self.sensor_activo["modelo_conversion"] = None
@@ -3204,9 +3332,9 @@ class TelegramManager:
                         or sensor_id
                     )
 
-                if disp_desvincular and canal_desvincular:
-                    sm_desv = self._obtener_sensor_manager()
-                    if sm_desv is not None and callable(
+                sm_desv = self._obtener_sensor_manager()
+                if sm_desv is not None:
+                    if disp_desvincular and canal_desvincular and callable(
                         getattr(sm_desv, "desasociar_canal", None)
                     ):
                         try:
@@ -3220,6 +3348,16 @@ class TelegramManager:
                                 disp_desvincular,
                                 canal_desvincular
                             )
+                    if callable(getattr(sm_desv, "desasociar_sensor", None)):
+                        try:
+                            sm_desv.desasociar_sensor(sensor_id)
+                        except Exception:
+                            self.logger.exception(
+                                "No se pudo desvincular el sensor %s tras desconexión.",
+                                sensor_id
+                            )
+
+            self._limpiar_vinculo_mqtt_sensor(sensor_id)
 
             enviar_menu_base = bool(usuarios_en_vivo)
 
@@ -3233,9 +3371,9 @@ class TelegramManager:
                 )
                 + "\n"
                 "<i>La identidad y la documentación del sensor "
-                "se conservan.</i>\n"
-                "Los datos en tiempo real quedan suspendidos para "
-                "este sensor hasta verificar su reconexión."
+                "se conservan, pero el canal quedó desvinculado.</i>\n"
+                "Los datos en tiempo real quedan suspendidos hasta "
+                "identificar nuevamente el sensor conectado."
             )
 
         # --------------------------------------------------
