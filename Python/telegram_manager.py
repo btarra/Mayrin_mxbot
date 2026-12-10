@@ -300,16 +300,28 @@ class TelegramManager:
         ):
             return False
 
+        mqtt_cfg = self.config.get("mqtt") or {}
+        topicos_cfg = mqtt_cfg.get("topicos") or {}
+        sufijo = str(mqtt_cfg.get("sufijo_instancia") or "").strip()
+        if sufijo and not sufijo.startswith("/"):
+            sufijo = f"/{sufijo}"
+
+        def _con_sufijo(base):
+            if sufijo and not base.endswith(sufijo):
+                return f"{base}{sufijo}"
+            return base
+
+        topico_in = _con_sufijo(
+            topicos_cfg.get("oled_entrada") or "mayrin/heltec/telegram/entrada"
+        )
+        topico_out = _con_sufijo(
+            topicos_cfg.get("oled_respuesta") or "mayrin/heltec/ia/respuesta"
+        )
+
         topicos = {
-            "telegram_entrada": (
-                ((self.config.get("mqtt") or {}).get("topicos") or {}).get("oled_entrada", "mayrin/heltec/telegram/entrada")
-            ),
-            "telegram_salida": (
-                ((self.config.get("mqtt") or {}).get("topicos") or {}).get("oled_respuesta", "mayrin/heltec/ia/respuesta")
-            ),
-            "ia_respuesta": (
-                ((self.config.get("mqtt") or {}).get("topicos") or {}).get("oled_respuesta", "mayrin/heltec/ia/respuesta")
-            )
+            "telegram_entrada": topico_in,
+            "telegram_salida": topico_out,
+            "ia_respuesta": topico_out,
         }
 
         topico = topicos.get(tipo)
@@ -327,9 +339,13 @@ class TelegramManager:
             )
             return False
 
+        texto_oled = contenido.strip()
+        if len(texto_oled) > 900:
+            texto_oled = texto_oled[:897] + "..."
+
         paquete = {
             "tipo": tipo,
-            "texto": contenido,
+            "texto": texto_oled,
             "timestamp": datetime.now(
                 timezone.utc
             ).isoformat()
@@ -1543,12 +1559,13 @@ class TelegramManager:
                                     self.sensor_activo["conectado"] = False
                             continue
 
-                        self.presencia_sensor_controlador = True
                         datos = copy.deepcopy(estado)
                         datos["sensor_id"] = ""
                         datos["presencia_fisica_detectada"] = True
                         datos["identidad_confirmada"] = False
-                        self.datos_presencia_sensor = copy.deepcopy(datos)
+                        with self.lock:
+                            self.presencia_sensor_controlador = True
+                            self.datos_presencia_sensor = copy.deepcopy(datos)
                         return datos
 
                     presente = estado.get("presente")
@@ -1670,7 +1687,8 @@ class TelegramManager:
                         except Exception:
                             self.logger.exception("No se pudo sincronizar la última lectura de %s.", sensor_id)
 
-                    self.presencia_sensor_controlador = True
+                    with self.lock:
+                        self.presencia_sensor_controlador = True
                     return {
                         **estado,
                         "sensor_id": sensor_id,
@@ -1683,16 +1701,31 @@ class TelegramManager:
                 "Error sincronizando estado de conexión con SensorManager."
             )
 
+        activo = None
+        presencia_copia = None
         with self.lock:
             if self.sensor_activo.get("conectado"):
                 activo = copy.deepcopy(self.sensor_activo)
-                if self._identificacion_fisica_confirmada(activo.get("sensor_id")):
-                    return {
-                        "sensor_id": activo.get("sensor_id"),
-                        "identidad_confirmada": True,
-                        "presencia_fisica_detectada": True,
-                        **(activo.get("datos_sensor") or {})
-                    }
+            elif self.presencia_sensor_controlador and isinstance(
+                self.datos_presencia_sensor, dict
+            ):
+                presencia_copia = copy.deepcopy(self.datos_presencia_sensor)
+
+        if activo is not None and self._identificacion_fisica_confirmada(
+            activo.get("sensor_id")
+        ):
+            return {
+                **(activo.get("datos_sensor") or {}),
+                "sensor_id": activo.get("sensor_id"),
+                "identidad_confirmada": True,
+                "presencia_fisica_detectada": True
+            }
+
+        if presencia_copia is not None:
+            return {
+                **presencia_copia,
+                "presencia_fisica_detectada": True
+            }
 
         # No usar telemetría residual del canal como sustituto de presencia física.
         return None
@@ -1880,10 +1913,28 @@ class TelegramManager:
                     return False, "El coeficiente b de la función logarítmica no puede ser cero."
 
             elif tipo_funcion == "steinhart_hart":
-                for clave in ("A", "B", "C", "r_fija", "v_cc"):
+                alias_sh = {
+                    "A": ("A", "a"),
+                    "B": ("B", "b"),
+                    "C": ("C", "c"),
+                    "r_fija": ("r_fija", "R_fija", "r_eq", "R_eq", "r_serie", "R1", "r1"),
+                    "v_cc": ("v_cc", "vcc", "V_cc", "VCC", "v_alimentacion"),
+                }
+                for clave, candidatas in alias_sh.items():
+                    actual = params.get(clave)
+                    if actual is None or actual == 0:
+                        for cand in candidatas:
+                            val_cand = params.get(cand)
+                            if val_cand is not None and (actual is None or val_cand != 0):
+                                params[clave] = val_cand
+                                actual = val_cand
+                                if val_cand != 0:
+                                    break
                     if params.get(clave) is None:
                         return False, f"Falta el parámetro {clave} de Steinhart-Hart."
                     numero_finito(params[clave], clave)
+                if numero_finito(params["A"], "A") == 0 and numero_finito(params["B"], "B") == 0:
+                    return False, "Los coeficientes A y B de Steinhart-Hart no pueden ser ambos cero."
                 if numero_finito(params["r_fija"], "r_fija") <= 0:
                     return False, "La resistencia fija debe ser mayor que cero."
                 if numero_finito(params["v_cc"], "v_cc") <= 0:
@@ -2059,7 +2110,7 @@ class TelegramManager:
             elif tipo_funcion == "steinhart_hart":
                 v_cc = self._normalizar_unidad_electrica(
                     float(params["v_cc"]),
-                    params.get("unidad_v_cc", "V"),
+                    params.get("unidad_v_cc") or "V",
                     unidad_entrada
                 )
                 r_fija = float(params["r_fija"])
@@ -2443,6 +2494,14 @@ class TelegramManager:
             "unidad_salida = 'estado', requiere_calibracion_cero = false, calculando umbral = (V_alto + V_bajo)/2, "
             "histeresis opcional (<= 25% de la diferencia), activo_bajo = (V_activo < V_inactivo), "
             "estado_activo y estado_inactivo.\n"
+            "3c. Si el sensor es un termistor NTC (ej. KY-013) y el usuario o datasheet aporta coeficientes "
+            "de Steinhart-Hart (A, B, C) o parametros Beta (R25 y Beta, convertibles con "
+            "A = 1/298.15 - (1/Beta)*ln(R25), B = 1/Beta, C = 0.0) junto con la resistencia fija/equivalente "
+            "y Vcc, usa tipo_funcion = 'steinhart_hart', unidad_salida = '°C', requiere_calibracion_cero = false, "
+            "y rellena explicitamente en parametros: 'A', 'B', 'C' (en mayusculas, para R en Ohmios y T en Kelvin), "
+            "'r_fija' (en Ohmios, usando la resistencia equivalente si hay pull-down en paralelo), "
+            "'v_cc' (en voltios), 'unidad_v_cc': 'V' y 'ntc_a_gnd' (false si el NTC va a Vcc y el voltaje "
+            "sube al calentar; true si el NTC va a GND y el voltaje baja al calentar).\n"
             "4. Indica rango_entrada (min y max en mV o V) y rango_salida (min y max en unidad_salida; en umbral_binario usa 0 y 1).\n"
             "5. Si el sensor tiene punto cero dependiente de Vcc o tolerancia de offset (como "
             "sensores Hall ratiométricos donde 0 T ≈ Vcc/2), marca requiere_calibracion_cero = true "
@@ -2470,6 +2529,13 @@ class TelegramManager:
             '      "a": 0.0,\n'
             '      "b": 0.0,\n'
             '      "c": 0.0,\n'
+            '      "A": 0.0,\n'
+            '      "B": 0.0,\n'
+            '      "C": 0.0,\n'
+            '      "r_fija": 0.0,\n'
+            '      "v_cc": 3.3,\n'
+            '      "unidad_v_cc": "V",\n'
+            '      "ntc_a_gnd": false,\n'
             '      "puntos": [],\n'
             '      "umbral": 0.0,\n'
             '      "histeresis": 0.0,\n'
@@ -2944,6 +3010,14 @@ class TelegramManager:
                 self.presencia_sensor_controlador = False
                 self.datos_presencia_sensor = {}
                 self.usuarios_aviso_sensor_conectado.clear()
+                self.esperando_confirmacion_tiempo_real.clear()
+
+                for uid, flujo in list(self.flujos_confirmacion_sensor.items()):
+                    if isinstance(flujo, dict) and flujo.get("etapa") in {
+                        "esperando_tipo_sensor_conectado",
+                        "esperando_confirmacion_identidad",
+                    }:
+                        self.flujos_confirmacion_sensor.pop(uid, None)
 
                 # La presencia física queda pendiente de verificar
                 # cuando se recupere la comunicación.
@@ -3023,10 +3097,15 @@ class TelegramManager:
                 usuarios_en_vivo = list(self.monitoreo_usuarios)
                 self.monitoreo_usuarios.clear()
                 self.esperando_confirmacion_tiempo_real.clear()
-                clave_canal = str(evento.get("canal_id") or "canal_sin_id")
+                clave_canal = str(
+                    evento.get("channel_id")
+                    or evento.get("canal_id")
+                    or evento.get("canal")
+                    or "canal_sin_id"
+                ).strip()
                 self.estados_conexion_sensores[f"canal:{clave_canal}"] = "desconectado"
                 for uid, flujo in list(self.flujos_confirmacion_sensor.items()):
-                    if isinstance(flujo, dict) and flujo.get("etapa") == "esperando_tipo_sensor_conectado":
+                    if isinstance(flujo, dict):
                         self.flujos_confirmacion_sensor.pop(uid, None)
 
             enviar_menu_base = bool(usuarios_en_vivo)
@@ -3064,11 +3143,27 @@ class TelegramManager:
                 if previo == "desconectado":
                     return
 
-                self.estados_conexion_sensores[
-                    sensor_id
-                ] = "desconectado"
+                self.estados_conexion_sensores.pop(sensor_id, None)
 
                 usuarios_en_vivo = []
+                disp_desvincular = str(
+                    evento.get("device_id")
+                    or evento.get("dispositivo_id")
+                    or datos_sensor.get("device_id")
+                    or datos_sensor.get("dispositivo_id")
+                    or self.sensor_activo.get("device_id")
+                    or ""
+                ).strip()
+                canal_desvincular = str(
+                    evento.get("channel_id")
+                    or evento.get("canal_id")
+                    or evento.get("canal")
+                    or datos_sensor.get("channel_id")
+                    or datos_sensor.get("canal_id")
+                    or datos_sensor.get("canal")
+                    or self.sensor_activo.get("channel_id")
+                    or ""
+                ).strip()
 
                 if mismo_sensor_activo:
 
@@ -3077,9 +3172,16 @@ class TelegramManager:
                         or sensor_id
                     )
 
-                    # No se elimina la identidad confirmada ni
-                    # el modelo de conversión.
+                    # Se conservan ficha, calibracion y documentacion en memoria,
+                    # pero se desvincula el canal fisico para exigir nueva confirmacion.
                     self.sensor_activo["conectado"] = False
+                    self.sensor_activo["sensor_id"] = ""
+                    self.sensor_activo["referencia"] = ""
+                    self.sensor_activo["fabricante"] = ""
+                    self.sensor_activo["identificacion_confirmada"] = False
+                    self.sensor_activo["conversion_lista"] = False
+                    self.sensor_activo["modelo_conversion"] = None
+                    self.sensor_activo["datos_sensor"] = {}
                     self.presencia_sensor_controlador = False
                     self.datos_presencia_sensor = {}
                     self.usuarios_aviso_sensor_conectado.clear()
@@ -3093,10 +3195,7 @@ class TelegramManager:
                     self.esperando_confirmacion_tiempo_real.clear()
 
                     for uid, flujo in list(self.flujos_confirmacion_sensor.items()):
-                        if (
-                            isinstance(flujo, dict)
-                            and flujo.get("etapa") == "esperando_tipo_sensor_conectado"
-                        ):
+                        if isinstance(flujo, dict):
                             self.flujos_confirmacion_sensor.pop(uid, None)
 
                 else:
@@ -3104,6 +3203,23 @@ class TelegramManager:
                         datos_sensor.get("referencia")
                         or sensor_id
                     )
+
+                if disp_desvincular and canal_desvincular:
+                    sm_desv = self._obtener_sensor_manager()
+                    if sm_desv is not None and callable(
+                        getattr(sm_desv, "desasociar_canal", None)
+                    ):
+                        try:
+                            sm_desv.desasociar_canal(
+                                disp_desvincular,
+                                canal_desvincular
+                            )
+                        except Exception:
+                            self.logger.exception(
+                                "No se pudo desvincular el canal %s/%s tras desconexión.",
+                                disp_desvincular,
+                                canal_desvincular
+                            )
 
             enviar_menu_base = bool(usuarios_en_vivo)
 
@@ -3145,7 +3261,7 @@ class TelegramManager:
                 ] = "conectado"
 
                 if mismo_sensor_activo:
-
+                    self.presencia_sensor_controlador = True
                     # Solo se recupera el acceso si su identidad
                     # y conversión ya estaban confirmadas.
                     if (
