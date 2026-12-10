@@ -300,9 +300,24 @@ class TelegramManager:
         ):
             return False
 
-        mqtt_cfg = self.config.get("mqtt") or {}
+        mqtt_cfg = self.config.get("mqtt") if isinstance(self.config, dict) else None
+        if not isinstance(mqtt_cfg, dict) or not mqtt_cfg:
+            mm_cfg = getattr(self.mqtt_manager, "config", None)
+            if isinstance(mm_cfg, dict):
+                mqtt_cfg = mm_cfg.get("mqtt") if isinstance(mm_cfg.get("mqtt"), dict) else mm_cfg
+        if not isinstance(mqtt_cfg, dict) or not mqtt_cfg:
+            try:
+                from config import cargar_configuracion
+                mqtt_cfg = cargar_configuracion().get("mqtt") or {}
+            except Exception:
+                mqtt_cfg = {}
+
         topicos_cfg = mqtt_cfg.get("topicos") or {}
-        sufijo = str(mqtt_cfg.get("sufijo_instancia") or "").strip()
+        sufijo = str(
+            mqtt_cfg.get("sufijo_instancia")
+            or getattr(self.mqtt_manager, "sufijo_instancia", "")
+            or os.getenv("MQTT_SUFIJO_INSTANCIA", "")
+        ).strip()
         if sufijo and not sufijo.startswith("/"):
             sufijo = f"/{sufijo}"
 
@@ -312,10 +327,14 @@ class TelegramManager:
             return base
 
         topico_in = _con_sufijo(
-            topicos_cfg.get("oled_entrada") or "mayrin/heltec/telegram/entrada"
+            topicos_cfg.get("oled_entrada")
+            or os.getenv("MQTT_TOPIC_OLED_ENTRADA", "").strip()
+            or "mayrin/heltec/telegram/entrada"
         )
         topico_out = _con_sufijo(
-            topicos_cfg.get("oled_respuesta") or "mayrin/heltec/ia/respuesta"
+            topicos_cfg.get("oled_respuesta")
+            or os.getenv("MQTT_TOPIC_OLED_RESPUESTA", "").strip()
+            or "mayrin/heltec/ia/respuesta"
         )
 
         topicos = {
@@ -361,14 +380,15 @@ class TelegramManager:
             publicado = self.mqtt_manager.publicar(
                 topico=topico,
                 mensaje=payload,
-                qos=1,
+                qos=0,
                 retain=False
             )
 
             if publicado:
                 self.logger.info(
-                    "Mensaje enviado al OLED mediante MQTT: %s",
-                    tipo
+                    "Mensaje enviado al OLED mediante MQTT: %s (topico=%s, qos=0)",
+                    tipo,
+                    topico
                 )
                 return True
 
