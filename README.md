@@ -81,7 +81,6 @@ El repositorio incluye **dos versiones de firmware (`0.7.2`)** dentro de `Arduin
 │   ├── sensor_manager.py
 │   ├── telegram_manager.py
 │   └── verificar_entorno.py
-├── .gitignore
 ├── LICENSE
 └── README.md
 ```
