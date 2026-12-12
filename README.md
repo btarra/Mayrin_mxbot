@@ -1,6 +1,6 @@
 # Mayrin
 
-**Mayrin** es un agente de inteligencia artificial diseñado para **interpretar, validar y presentar sensores y sus respectivas mediciones expresadas en una magnitud física**. Integra adquisición de señales mediante microcontroladores ESP32, transporte de telemetría por MQTT sobre TLS, procesamiento modular en Python, razonamiento asistido por Google Gemini e interacción conversacional a través de Telegram.
+**Mayrin** es un agente de inteligencia artificial diseñado para **interpretar, validar y presentar sensores y sus respectivas mediciones expresadas en una magnitud física**. Integra adquisición de señales mediante microcontroladores ESP32, transporte de telemetría por MQTT sobre TLS, procesamiento modular en Python, razonamiento asistido por Google Gemini, un **dashboard web en tiempo real** e interacción conversacional a través de Telegram.
 
 > **Nota personal del autor:** Si adaptas, estudias o extiendes este proyecto, te pido en lo posible **mantener el nombre de Mayrin**, ya que tiene un significado muy especial para mí.
 
@@ -9,8 +9,9 @@
 ## Características principales
 
 - **Comunicación 100% MQTT + TLS (Firmware `0.7.2`):** recepción y validación continua de telemetría, estados de canal, eventos de conexión/desconexión y estado del dispositivo sobre MQTT seguro (puerto `8883`), sin necesidad de configurar IPs locales ni exigir que la ESP32 y el servidor compartan la misma red Wi-Fi durante la operación.
-- **Interfaz conversacional en Telegram:** menú interactivo y comunicación en lenguaje natural para registrar sensores, consultar lecturas, revisar diagnósticos y gestionar el sistema de forma remota.
-- **Identificación y calibración asistida con Google Gemini:** análisis técnico de sensores a partir de evidencias eléctricas, visuales y descriptivas, junto con soporte para modelos matemáticos y reglas de conversión a magnitudes físicas.
+- **Interfaz conversacional en Telegram:** menú interactivo y comunicación en lenguaje natural para registrar sensores, consultar lecturas, abrir el dashboard web (**Opción 7** o escribiendo `dashboard`), revisar diagnósticos y gestionar el sistema de forma remota.
+- **Dashboard web en tiempo real (`/dashboard`):** panel interactivo servido por FastAPI (`dashboard_web.py`) con gráfica en vivo mediante Chart.js (alternable entre magnitud física y voltaje ADC en `GPIO32`), hora local en formato AM/PM, ficha técnica con tipo de fórmula y ecuación de conversión, catálogo de unidades físicas confirmadas con historial/fotografía, registro de eventos recientes y exportación a **CSV**.
+- **Identificación y calibración asistida con Google Gemini:** análisis técnico de sensores a partir de evidencias eléctricas, visuales y descriptivas, junto con soporte para modelos matemáticos y reglas de conversión deterministas a magnitudes físicas.
 - **Gestión y consulta de datasheets:** indexación y extracción de información técnica desde hojas de datos en formato PDF para fundamentar las interpretaciones del agente.
 - **Visualización en pantalla OLED o indicador LED:** soporte integrado en **Heltec** para desplegar estado y mensajes/respuestas en pantalla OLED, e indicador visual por **LED integrado (`GPIO2`)** en la versión **ESP32-WROOM-32 DEVKIT V1**.
 - **Soporte multi-instancia sin editar código:** los archivos `.ino` y `.py` permanecen constantes ante cambios de red o nuevas estaciones; toda la configuración de credenciales, identidad y aislamiento entre instancias vive en `Python/.env` y `config.h`.
@@ -66,6 +67,7 @@ El repositorio incluye **dos versiones de firmware (`0.7.2`)** dentro de `Arduin
 │   ├── ai_manager.py
 │   ├── auth.py
 │   ├── config.py
+│   ├── dashboard_web.py
 │   ├── datasheet_manager.py
 │   ├── identificador_sensores.py
 │   ├── logging_config.py
@@ -95,7 +97,7 @@ El repositorio incluye **dos versiones de firmware (`0.7.2`)** dentro de `Arduin
 - **Placa ESP32 compatible** (Heltec WiFi LoRa 32 V2 o ESP32-WROOM-32 DEVKIT V1) con **cable USB de datos**.
 - **Componentes base:** protoboard, cables jumper, resistencia pull-down de **47 kΩ** y sensores de prueba (por ejemplo, **FC-51** o **KY-013**).
 - **Equipo servidor:** computador (Windows/Linux) o **Raspberry Pi** con Raspberry Pi OS, tarjeta microSD y fuente de alimentación para operación continua.
-- **Red Wi-Fi en banda 2.4 GHz sin bloqueo de puertos MQTT/NTP:** el ESP32 solo soporta Wi-Fi **2.4 GHz**, el bróker por defecto (`broker.hivemq.com`) usa el puerto **8883 (MQTT sobre TLS)** y se requiere acceso **NTP** (`pool.ntp.org` / `time.nist.gov`) para validar certificados TLS. **Evita redes institucionales o corporativas** que bloqueen el puerto `8883`. Si vas a migrar archivos hacia una Raspberry Pi por `scp`, el PC y la Raspberry Pi deben estar en la misma red local.
+- **Red Wi-Fi en banda 2.4 GHz sin bloqueo de puertos MQTT/NTP:** el ESP32 solo soporta Wi-Fi **2.4 GHz**, el bróker por defecto (`broker.hivemq.com`) usa el puerto **8883 (MQTT sobre TLS)** y se requiere acceso **NTP** (`pool.ntp.org` / `time.nist.gov`) para validar certificados TLS. **Evita redes institucionales o corporativas** que bloqueen el puerto `8883`. Para abrir el dashboard web en red local o migrar archivos a una Raspberry Pi por `scp`, los dispositivos deben estar en la misma red local (con el puerto `8000` accesible).
 
 ### Software y credenciales
 
@@ -125,6 +127,7 @@ Edita `Python/.env` y reemplaza los marcadores `PONER_AQUI_...` con tus valores 
 - `MQTT_CLIENT_ID`: identificador único del backend Python ante el bróker. **Nunca uses el mismo `MQTT_CLIENT_ID` que en `config.h` de la ESP32**, ya que ambos clientes se conectan simultáneamente y el bróker los desconectará en bucle si colisionan.
 - `MAYRIN_SECRET_KEY`: clave secreta aleatoria de mínimo 32 caracteres.
 - `DEVICE_TOKEN`: clave aleatoria de mínimo 32 caracteres usada únicamente por la API HTTP local/administrativa si `DEVICES_ENABLED=true` (el firmware `0.7.2` no realiza peticiones HTTP al Core).
+- `DASHBOARD_URL` *(opcional)*: URL personalizada o pública del dashboard web (por ejemplo `https://tu-tunel.trycloudflare.com/dashboard` si expones el panel fuera de tu red local). Si se omite o queda vacía, Mayrin calcula automáticamente la dirección local `http://<IP_LOCAL>:8000/dashboard`.
 
 > Puedes generar claves aleatorias seguras de más de 32 caracteres ejecutando:
 > ```bash
@@ -191,7 +194,7 @@ Si prefieres ejecutar Mayrin de forma autónoma en una Raspberry Pi después de 
    > **Nota SSL en Raspberry Pi:** si ocurre un error de certificado (`certificate is not yet valid`), verifica la hora del sistema con `timedatectl` y reinicia NTP con `sudo systemctl restart systemd-timesyncd`.
 4. **Configurar el arranque automático con `systemd`:**
    ```bash
-   cd ~/mayrin_mxbot && sudo tee /etc/systemd/system/mayrin.service > /dev/null <<EOF ## ### $PWD/main.py (*Espressif (Arduino (`Adafruit_GFX.h`) (`Adafruit_SSD1306.h`) (`ArduinoJson.h`, (`Mayrin_Heltec` (`PubSubClient.h`) (`time.h`, (no (pantalla (running)`**. *(control *(solo **Adicionales **Comunes **Gestor **Incluidas **`active **esp32** - --- --no-pager --now -gn) 6) After="network-online.target" Automation Bot Cabeceras Configuración Description="Mayrin" EOF ESP32 ESP32/C EnvironmentFile="$PWD/.env" ExecStart="$PWD/.venv/bin/python" Group="$(id" IDE) Instala Librerías Librerías**: OLED):** Restart="always" RestartSec="10" Systems*) Tarjetas** Type="simple" User="$(whoami)" Verifica WantedBy="multi-user.target" Wants="network-online.target" WorkingDirectory="$PWD" [Install] [Service] [Unit] `Adafruit_BusIO` `Adafruit_GFX_Library` `Adafruit_SSD1306` `ArduinoJson` `ESPmDNS.h` `GPIO32` `Mayrin_Heltec` `Mayrin_Heltec`)* `Mayrin_WROOM`):** `PubSubClient` `WebServer.h`, `WiFi.h`, `WiFiClientSecure.h`, `Wire.h` ``` `driver/rtc_io.h` `esp_system.h`) `stdlib.h`, `string.h`, a abierto)* adicional):** ambas canal como con core daemon-reload de del desde detección el en enable estado estándar figure firmware instalación interno las librerías mayrin.service paquete para placas pull-up que requeridas requieren servicio siguientes solo status sudo systemctl versión y> **Nota de Firmware `0.7.2`:** no utiliza `WiFiClient.h` ni `HTTPClient.h`, ya que se eliminaron las consultas HTTP salientes hacia el Core. `Mayrin_WROOM` no requiere librerías OLED ni I2C.
+   cd ~/mayrin_mxbot && sudo tee /etc/systemd/system/mayrin.service > /dev/null <<EOF ## ### $PWD/main.py (*Espressif (Arduino (`Adafruit_GFX.h`) (`Adafruit_SSD1306.h`) (`ArduinoJson.h`, (`Mayrin_Heltec` (`PubSubClient.h`) (`time.h`, (no (running)`**. *(control *(solo **Adicionales **Comunes **Gestor **Incluidas **`active **esp32** - --- --no-pager --now -gn) 6) After="network-online.target" Arduino Automation Bot Configuración Description="Mayrin" EOF ESP32 ESP32/C EnvironmentFile="$PWD/.env" ExecStart="$PWD/.venv/bin/python" Group="$(id" IDE IDE) Instala Librerías Librerías**: OLED)*:** Restart="always" RestartSec="10" Systems*) Tarjetas** Type="simple" User="$(whoami)" Verifica WantedBy="multi-user.target" Wants="network-online.target" WorkingDirectory="$PWD" [Install] [Service] [Unit] `Adafruit_BusIO` `Adafruit_GFX_Library` `Adafruit_SSD1306` `ArduinoJson` `ESPmDNS.h`, `GPIO32` `Mayrin_Heltec`)*, `Mayrin_Heltec`, `Mayrin_WROOM`):** `PubSubClient` `WebServer.h`, `WiFi.h`, `WiFiClientSecure.h`, `Wire.h` ``` `driver/rtc_io.h` `esp_system.h`). `stdlib.h`, `string.h`, a abierto)* adicional):** ambas cabeceras canal como con core daemon-reload de del desde detección el en enable entorno estado estándar figure firmware instalación interno las librerías mayrin.service pantalla paquete para placas pull-up que requeridas requieren servicio siguientes status sudo systemctl tarjetas versión y> **Nota de Firmware `0.7.2`:** no utiliza `WiFiClient.h` ni `HTTPClient.h`, ya que se eliminaron las consultas HTTP salientes hacia el Core. `Mayrin_WROOM` no requiere librerías OLED ni I2C.
 
 ### Pasos de configuración y carga
 
@@ -216,11 +219,34 @@ Cada carpeta de sketch (`Mayrin_Heltec/` y `Mayrin_WROOM/`) contiene ya su archi
 
 ---
 
+## Dashboard web en tiempo real
+
+Al arrancar `main.py`, el módulo `dashboard_web.py` se monta automáticamente sobre la API FastAPI (puerto `8000` por defecto), sin pasos de instalación adicionales.
+
+### Cómo acceder
+
+- **Desde Telegram:** selecciona la **Opción 7** del menú principal o escribe **`dashboard`** para recibir el enlace directo.
+- **Desde el navegador (misma red Wi-Fi):** abre `http://<IP_DEL_SERVIDOR>:8000/dashboard` (o `http://<hostname>.local:8000/dashboard` si mDNS está activo en tu red).
+  - *Nota:* asegúrate de abrirlo con **`http://`** (evitando que el navegador redirija automáticamente a `https://`) y, desde el celular, permanece en la misma red Wi-Fi que el servidor.
+- **Desde fuera de tu red local *(opcional)*:** puedes exponer `http://localhost:8000` mediante un túnel HTTPS (por ejemplo `cloudflared`) y asignar la URL resultante en `DASHBOARD_URL` dentro de `Python/.env`.
+
+### Funcionalidades y rutas disponibles
+
+- **Panel en vivo (`/dashboard`):** muestra el estado de conexión de MQTT y la ESP32, reloj sincronizado en formato **AM/PM**, lectura actual convertida y cruda, gráfica interactiva (Chart.js) alternable entre la magnitud física y el voltaje ADC en `GPIO32`, ficha técnica del sensor activo (incluyendo tipo de fórmula y ecuación de conversión), catálogo de sensores confirmados con modal de historial/fotografía, registro de eventos recientes y exportación del historial a **CSV**.
+- **Endpoints internos del panel:**
+  - `GET /dashboard`: interfaz web HTML/JS.
+  - `GET /api/dashboard/estado`: estado en vivo en JSON (MQTT, ESP32, sensor activo, conversión, historial reciente, catálogo y eventos).
+  - `GET /api/dashboard/sensor/{sensor_id}/historial`: historial de lecturas de una unidad física confirmada.
+  - `GET /api/dashboard/foto/{nombre}`: entrega segura de las fotografías de evidencia registradas.
+
+---
+
 ## Primer uso y entrenamiento de sensores
 
 1. Con el backend Python activo (localmente o en la Raspberry Pi) y la ESP32 conectada a MQTT, abre en Telegram el enlace `t.me/...` generado por `@BotFather` y envía `/start`.
-2. El sistema inicia **sin sensores registrados** por defecto; al conectar un sensor en `GPIO32` (respetando el máximo de `3.3 V`), sigue el flujo interactivo de identificación y entrenamiento desde el menú de Telegram.
-3. Puedes tomar como guía práctica los **dos archivos `.docx` de ejemplo** incluidos en el repositorio para registrar y validar los sensores **FC-51** (obstáculos por infrarrojos) y **KY-013** (temperatura analógica NTC).
+2. El sistema inicia **sin sensores registrados** por defecto; al conectar un sensor en `GPIO32` (respetando el máximo de `3.3 V`), sigue el flujo interactivo de identificación y entrenamiento desde el menú de Telegram. Al reconectar un sensor ya registrado, Mayrin prioriza las unidades físicas confirmadas y evita duplicar fichas técnicas de modelo en el catálogo.
+3. Puedes abrir el panel visual en cualquier momento con la **Opción 7** o escribiendo **`dashboard`** en Telegram.
+4. Puedes tomar como guía práctica los **dos archivos `.docx` de ejemplo** incluidos en el repositorio para registrar y validar los sensores **FC-51** (obstáculos por infrarrojos) y **KY-013** (temperatura analógica NTC).
 
 ---
 
@@ -232,9 +258,10 @@ Esta sección resume el propósito técnico de cada componente del repositorio p
 
 | Archivo | Función dentro del sistema |
 | :--- | :--- |
-| **`.env`** | Archivo central de configuración con las variables de entorno del sistema (tokens, claves de API, parámetros MQTT, los 6 tópicos activos, `MQTT_SUFIJO_INSTANCIA`, seguridad e identificación de dispositivos). |
-| **`main.py`** | Punto de entrada principal; orquesta la inicialización, conexión entre módulos, ejecución concurrente de servicios y cierre ordenado de Mayrin. |
+| **`.env`** | Archivo central de configuración con las variables de entorno del sistema (tokens, claves de API, parámetros MQTT, los 6 tópicos activos, `MQTT_SUFIJO_INSTANCIA`, `DASHBOARD_URL` opcional, seguridad e identificación de dispositivos). |
+| **`main.py`** | Punto de entrada principal; orquesta la inicialización, conexión entre módulos, montaje del dashboard web en la API, ejecución concurrente de servicios y cierre ordenado de Mayrin. |
 | **`config.py`** | Carga, interpreta y valida las variables definidas en `.env`, aplicando automáticamente `MQTT_SUFIJO_INSTANCIA` a los 6 tópicos MQTT y verificando reglas de seguridad antes del arranque. |
+| **`dashboard_web.py`** | Monta la interfaz web del dashboard en tiempo real (`/dashboard`) y sus endpoints `/api/dashboard/*` sobre FastAPI: telemetría en vivo, gráfica Chart.js (magnitud física / voltaje `GPIO32`), ficha técnica con fórmula y ecuación, catálogo de sensores con modal de historial/foto, eventos y exportación CSV. |
 | **`verificar_entorno.py`** | Script de diagnóstico previo que verifica la instalación de las librerías de `requirements.txt`, comprueba que `.env` no conserve marcadores sin editar y muestra los datos necesarios para alinear `config.h`. |
 | **`requirements.txt`** | Listado de dependencias externas de Python necesarias para ejecutar el proyecto. |
 | **`logging_config.py`** | Configura el sistema centralizado de registros (*logs*) en consola y archivo para trazabilidad y depuración. |
@@ -249,7 +276,7 @@ Esta sección resume el propósito técnico de cada componente del repositorio p
 | **`memory_manager.py`** | Administra el historial conversacional reciente por usuario para dar continuidad al diálogo sin desbordar el contexto. |
 | **`personalidad_mayrin.py`** | Define el perfil base, directrices de comportamiento, estilo comunicativo e identidad del agente Mayrin. |
 | **`personality_manager.py`** | Carga, ensambla y suministra las instrucciones de personalidad al gestor de IA durante la ejecución. |
-| **`telegram_manager.py`** | Capa de interacción con el usuario en Telegram: gestiona comandos, menús interactivos, recepción de texto/imágenes, flujos de calibración, presentación de mediciones y envío hacia los tópicos OLED definidos en `.env`. |
+| **`telegram_manager.py`** | Capa de interacción con el usuario en Telegram: gestiona comandos, menús interactivos (incluido el acceso al dashboard web por opción 7 / `dashboard`), recepción de texto/imágenes, deduplicación del catálogo de sensores registrados, flujos de calibración, presentación de mediciones y envío hacia los tópicos OLED definidos en `.env`. |
 
 ### Carpeta `Arduino IDE/`
 
