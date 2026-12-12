@@ -3750,6 +3750,7 @@ class TelegramManager:
         ]
         if not candidatas:
             return ""
+
         modelo_norm = self._normalizar(modelo_final or "")
 
         def puntaje(item):
@@ -3758,12 +3759,161 @@ class TelegramManager:
                 modelo_norm and prob_norm
                 and (modelo_norm in prob_norm or prob_norm in modelo_norm)
             )
-            confirmada = bool(item.get("confirmada_por_usuario"))
+            claridad = int(item.get("claridad_visual_pct") or item.get("seguridad_pct") or 0)
             seguridad = int(item.get("seguridad_pct") or 0)
-            return (1 if coincide else 0, 1 if confirmada else 0, seguridad)
+            confirmada = bool(item.get("confirmada_por_usuario"))
+            # Prioridad: 1) coincide con veredicto final, 2) mayor claridad/nitidez visual, 3) seguridad, 4) confirmada
+            return (1 if coincide else 0, claridad, seguridad, 1 if confirmada else 0)
 
         mejor = max(candidatas, key=puntaje)
         return str(mejor.get("ruta") or "").strip()
+
+    def _buscar_sensores_similares_registrados(
+        self,
+        modelo="",
+        magnitud="",
+        descripcion="",
+        pines="",
+        observaciones=None
+    ):
+        """Compara modelo, magnitud y descripción/observaciones contra sensores ya registrados en memoria."""
+        stopwords = {
+            "sensor", "modulo", "módulo", "para", "con", "sin", "los", "las", "del", "una", "uno",
+            "que", "por", "como", "tipo", "salida", "entrada", "pines", "pin", "conectado", "esp32",
+            "mayrin", "gpio", "gpio32", "vcc", "gnd", "out", "placa", "pcb", "color", "rojo", "negro",
+            "azul", "verde", "desconocido", "determinada", "determinado", "probable", "aproximadamente"
+        }
+
+        def _tokens(texto):
+            norm = self._normalizar(str(texto or ""))
+            return {
+                t for t in re.findall(r"[a-z0-9]{2,}", norm)
+                if t not in stopwords
+            }
+
+        modelo_norm = self._normalizar(str(modelo or ""))
+        if modelo_norm in {"desconocido", "no determinado", "nodeterminado", "sin nombre"}:
+            modelo_norm = ""
+
+        mag_norm = self._normalizar(str(magnitud or ""))
+        if mag_norm in {"desconocido", "no determinada", "nodeterminada", "ninguna"}:
+            mag_norm = ""
+
+        obs_txt = " ".join(str(o) for o in (observaciones or []))
+        texto_consulta = " ".join([str(modelo or ""), str(descripcion or ""), str(pines or ""), obs_txt])
+        tokens_consulta = _tokens(texto_consulta)
+
+        if not modelo_norm and not tokens_consulta and not mag_norm:
+            return []
+
+        candidatos_bd = []
+        fichas_todas = self._obtener_fichas() if callable(getattr(self, "_obtener_fichas", None)) else {}
+        if isinstance(fichas_todas, dict):
+            for clave_f, f_val in fichas_todas.items():
+                if not isinstance(f_val, dict):
+                    continue
+                ev = f_val.get("evidencias") if isinstance(f_val.get("evidencias"), dict) else {}
+                resp_u = ev.get("respuestas_usuario") if isinstance(ev.get("respuestas_usuario"), dict) else {}
+                ev_vis = " ".join(str(x) for x in (ev.get("evidencias_visuales") or []))
+                perfil = f_val.get("perfil_tecnico") if isinstance(f_val.get("perfil_tecnico"), dict) else {}
+                candidatos_bd.append({
+                    "sensor_id": str(f_val.get("sensor_id") or "").strip(),
+                    "referencia": str(f_val.get("referencia") or f_val.get("nombre") or clave_f).strip(),
+                    "fabricante": str(f_val.get("fabricante") or "").strip(),
+                    "magnitud": str(f_val.get("tipo") or perfil.get("magnitud") or "").strip(),
+                    "pin": str(f_val.get("canal_id") or f_val.get("channel_id") or f_val.get("gpio") or "").strip(),
+                    "texto_extra": " ".join([
+                        str(f_val.get("descripcion") or ""),
+                        str(resp_u.get("descripcion") or ""),
+                        str(resp_u.get("pines") or ""),
+                        str(perfil.get("justificacion") or ""),
+                        ev_vis,
+                    ])
+                })
+
+        base_dir = Path(__file__).resolve().parent
+        for id_path in (base_dir / "identificaciones_sensores.json", base_dir / "data" / "identificaciones_sensores.json"):
+            if id_path.is_file():
+                try:
+                    raw_id = json.loads(id_path.read_text(encoding="utf-8"))
+                    regs = raw_id.values() if isinstance(raw_id, dict) else (raw_id if isinstance(raw_id, list) else [])
+                    for reg in regs:
+                        if not isinstance(reg, dict):
+                            continue
+                        conf = reg.get("identificacion_confirmada") if isinstance(reg.get("identificacion_confirmada"), dict) else reg
+                        datos_c = conf.get("datos") if isinstance(conf.get("datos"), dict) else {}
+                        candidatos_bd.append({
+                            "sensor_id": str(reg.get("sensor_id") or conf.get("sensor_id") or "").strip(),
+                            "referencia": str(datos_c.get("referencia") or reg.get("referencia") or "").strip(),
+                            "fabricante": str(datos_c.get("fabricante") or reg.get("fabricante") or "").strip(),
+                            "magnitud": str(datos_c.get("tipo") or datos_c.get("magnitud") or reg.get("magnitud") or "").strip(),
+                            "pin": str(reg.get("channel_id") or reg.get("canal_id") or reg.get("gpio") or "").strip(),
+                            "texto_extra": " ".join([
+                                str(datos_c.get("descripcion") or ""),
+                                str(datos_c.get("justificacion") or ""),
+                                str(reg.get("observaciones") or ""),
+                            ])
+                        })
+                except Exception:
+                    pass
+
+        coincidencias = {}
+        for cand in candidatos_bd:
+            ref_cand = cand["referencia"]
+            ref_norm = self._normalizar(ref_cand)
+            if not ref_norm:
+                continue
+
+            mag_cand_norm = self._normalizar(cand["magnitud"])
+            tokens_cand = _tokens(f"{ref_cand} {cand['fabricante']} {cand['texto_extra']}")
+
+            prob = 0
+            motivo = ""
+
+            # 1. Coincidencia directa por modelo / referencia (ej. FC-51, KY-024, KY-013)
+            if modelo_norm and (modelo_norm == ref_norm or modelo_norm in ref_norm or ref_norm in modelo_norm):
+                prob = 95
+                motivo = "Coincide el modelo/referencia"
+            elif ref_norm in self._normalizar(texto_consulta) and len(ref_norm) >= 4:
+                prob = 90
+                motivo = "La referencia aparece en la descripción o foto"
+            else:
+                # 2. Coincidencia por magnitud + firma técnica (componentes/descripción)
+                misma_mag = bool(
+                    mag_norm and mag_cand_norm
+                    and (mag_norm in mag_cand_norm or mag_cand_norm in mag_norm)
+                )
+                comunes = tokens_consulta & tokens_cand
+                if misma_mag and len(comunes) >= 2:
+                    ratio = len(comunes) / max(1, min(len(tokens_consulta), len(tokens_cand)))
+                    prob = min(88, max(72, int(round(65 + ratio * 30))))
+                    motivo = f"Misma magnitud y rasgos técnicos ({', '.join(sorted(comunes)[:4])})"
+                elif len(comunes) >= 3:
+                    ratio = len(comunes) / max(1, min(len(tokens_consulta), len(tokens_cand)))
+                    if ratio >= 0.45:
+                        prob = min(84, int(round(60 + ratio * 30)))
+                        motivo = f"Rasgos técnicos coincidentes ({', '.join(sorted(comunes)[:4])})"
+
+            if prob >= 70:
+                clave_dedup = (cand["sensor_id"], ref_norm)
+                prev_item = coincidencias.get(clave_dedup)
+                if prev_item is None or prob > prev_item["probabilidad_pct"]:
+                    coincidencias[clave_dedup] = {
+                        "sensor_id": cand["sensor_id"],
+                        "referencia": ref_cand,
+                        "magnitud": cand["magnitud"],
+                        "pin": cand["pin"],
+                        "probabilidad_pct": prob,
+                        "motivo": motivo,
+                    }
+
+        resultados = list(coincidencias.values())
+        resultados.sort(
+            key=lambda x: (1 if x.get("sensor_id") else 0, x.get("probabilidad_pct", 0)),
+            reverse=True
+        )
+        return resultados
+
 
     def _resolver_ruta_foto_sensor(self, doc_info):
         """Busca la foto principal en la ficha o en evidencias previas y valida que exista en disco."""
@@ -3812,35 +3962,98 @@ class TelegramManager:
             analisis = {**analisis["analisis"], **analisis}
         if not isinstance(analisis, dict):
             analisis = {}
-        vp_foto = (sesion.get("veredicto_preliminar_foto") or {}) if isinstance(sesion, dict) else {}
-        categoria = str(analisis.get("categoria_componente") or vp_foto.get("categoria_componente") or "desconocido").strip()
-        compatible = str(analisis.get("compatible_con_mayrin") or vp_foto.get("compatible_con_mayrin") or "desconocido").strip().lower()
-        motivo_comp = str(analisis.get("motivo_compatibilidad") or vp_foto.get("motivo_compatibilidad") or "").strip()
 
-        mapa_compatibilidad = {
-            "si": "✅ Sí sirve para Mayrin",
-            "parcialmente": "⚠️ Sirve parcialmente / con reservas",
-            "no": "❌ NO sirve para Mayrin",
-        }
-        etiqueta_compatibilidad = mapa_compatibilidad.get(compatible, "❓ Por determinar")
+        vp = (sesion.get("veredicto_preliminar_foto") or {}) if isinstance(sesion, dict) else {}
+        resp = (sesion.get("respuestas") or {}) if isinstance(sesion, dict) else {}
 
-        lineas = [
-            "🔎 <b>Evaluación de compatibilidad con Mayrin</b>",
-            f"• <b>Clasificación del módulo:</b> {html.escape(categoria)}",
-            f"• <b>Compatibilidad con Mayrin:</b> {etiqueta_compatibilidad}",
-        ]
-        if motivo_comp:
-            lineas.append(f"• <b>Dictamen técnico:</b> {html.escape(motivo_comp)}")
-        await self._enviar_html(update, "\n".join(lineas))
+        cat = str(
+            analisis.get("categoria_componente")
+            or vp.get("categoria_componente")
+            or "desconocido"
+        ).strip().lower()
+        comp = str(
+            analisis.get("compatible_con_mayrin")
+            or vp.get("compatible_con_mayrin")
+            or "desconocido"
+        ).strip().lower()
+        motivo = str(
+            analisis.get("motivo_compatibilidad")
+            or vp.get("motivo_compatibilidad")
+            or ""
+        ).strip()
+        modelo = str(
+            analisis.get("modelo")
+            or analisis.get("modelo_probable")
+            or resp.get("referencia")
+            or vp.get("modelo_probable")
+            or "Módulo analizado"
+        ).strip()
+        magnitud = str(
+            analisis.get("magnitud")
+            or analisis.get("tipo")
+            or resp.get("magnitud")
+            or vp.get("magnitud_fisica")
+            or ""
+        ).strip()
 
-        if compatible == "no" or categoria == "actuador_o_emisor":
-            await self._enviar_html(
-                update,
-                "🚫 <b>Módulo incompatible o no es un sensor.</b>\n"
-                f"{html.escape(motivo_comp or 'Este componente no entrega una señal de sensor válida para GPIO32.')}\n\n"
-                "No se recomienda activarlo para monitoreo. Escribe <b>no</b> para descartarlo "
-                "(o <b>sí</b> únicamente si deseas conservar esta nota técnica en el historial)."
+        # Verificar si por foto y/o descripción ya corresponde a un sensor registrado en memoria
+        similares = await asyncio.to_thread(
+            self._buscar_sensores_similares_registrados,
+            modelo=modelo,
+            magnitud=magnitud,
+            descripcion=str(resp.get("descripcion") or ""),
+            pines=str(resp.get("pines") or ""),
+            observaciones=(sesion.get("observaciones_fotos_sensor") or []) if isinstance(sesion, dict) else []
+        )
+
+        if similares:
+            lineas_sim = [
+                "🗂️ <b>Aviso: posible sensor ya registrado en memoria</b>",
+                "Por la fotografía y/o descripción proporcionada, este módulo coincide con un registro previo:"
+            ]
+            for sim in similares[:3]:
+                ref_s = html.escape(str(sim.get("referencia") or "Sensor"))
+                sid_s = str(sim.get("sensor_id") or "").strip()
+                pin_s = str(sim.get("pin") or "").strip()
+                prob_s = int(sim.get("probabilidad_pct") or 0)
+                mot_s = html.escape(str(sim.get("motivo") or ""))
+                det = []
+                if sid_s:
+                    det.append(f"Unidad física: <code>{html.escape(sid_s)}</code>")
+                if pin_s:
+                    det.append(f"Pin: <code>{html.escape(pin_s)}</code>")
+                det.append(f"Probabilidad: {prob_s}%")
+                lineas_sim.append(f"• <b>{ref_s}</b> ({' | '.join(det)}) — {mot_s}")
+            lineas_sim.append(
+                "<i>Si es la misma unidad física que ya registraste, escribe <b>cancelar</b> para no duplicarla; "
+                "si es un ejemplar nuevo distinto, escribe <b>confirmar</b> para registrarlo.</i>"
             )
+            await self._enviar_html(update, "\n".join(lineas_sim))
+
+        if comp == "no" or cat == "actuador_o_emisor":
+            texto = (
+                "🚫 <b>Dictamen de compatibilidad: NO SIRVE PARA MAYRIN</b>\n\n"
+                f"• <b>Componente identificado:</b> {html.escape(modelo)}\n"
+                f"• <b>Clasificación:</b> {html.escape('Actuador / emisor (no es sensor)' if cat == 'actuador_o_emisor' else 'Incompatible con adquisición en GPIO32')}\n"
+                f"• <b>Motivo técnico:</b> {html.escape(motivo or 'Mayrin solo adquiere señales de sensores de entrada en GPIO32 (3.3 V) que midan una magnitud física.')}\n\n"
+                "⚠️ <i>Se recomienda escribir <b>cancelar</b> para no registrar este componente como sensor activo.</i>"
+            )
+            await self._enviar_html(update, texto)
+        elif comp == "parcial":
+            texto = (
+                "⚠️ <b>Dictamen de compatibilidad: USO LIMITADO EN MAYRIN</b>\n\n"
+                f"• <b>Componente:</b> {html.escape(modelo)}\n"
+                f"• <b>Observación técnica:</b> {html.escape(motivo or 'El canal GPIO32 de Mayrin está optimizado para señales analógicas continuas.')}"
+            )
+            await self._enviar_html(update, texto)
+        elif comp == "si":
+            texto = (
+                "✅ <b>Dictamen de compatibilidad: COMPATIBLE CON MAYRIN</b>\n\n"
+                f"• <b>Sensor:</b> {html.escape(modelo)}\n"
+                f"• <b>Motivo:</b> {html.escape(motivo or 'Entrega una magnitud física interpretable en el canal ADC GPIO32 (3.3 V).')}"
+            )
+            await self._enviar_html(update, texto)
+
 
     def _aplicar_foto_referencia_en_fichas(self, flujo, referencia, sensor_id=None):
         if not isinstance(flujo, dict):
@@ -8923,8 +9136,10 @@ class TelegramManager:
                 sesion["evidencias_visuales"].append(
                     f"[CONFIRMACIÓN DEL USUARIO]: El usuario confirmó el veredicto preliminar ({modelo_vp})."
                 )
-                if sesion.get("fotos_candidatas"):
-                    sesion["fotos_candidatas"][-1]["confirmada_por_usuario"] = True
+                for _fc in (sesion.get("fotos_candidatas") or []):
+                    if isinstance(_fc, dict):
+                        _fc["confirmada_por_usuario"] = True
+                sesion["_autofill_foto"] = True
 
                 # Saltar preguntas ya respondidas por la foto/confirmación
                 while paso_actual < len(preguntas):
@@ -9461,36 +9676,71 @@ class TelegramManager:
 
         try:
             datos = await asyncio.to_thread(Path(ruta).read_bytes)
+
+            fotos_previas = [
+                f for f in (sesion.get("fotos_candidatas") or [])
+                if isinstance(f, dict)
+            ]
+            foto_anterior = fotos_previas[-1] if fotos_previas else None
+            obs_acumuladas_previas = [
+                str(o).strip()
+                for o in (sesion.get("observaciones_fotos_sensor") or [])
+                if str(o).strip()
+            ]
+
+            bloque_contexto_previo = ""
+            if isinstance(foto_anterior, dict):
+                mod_prev = str(foto_anterior.get("modelo_probable") or "Desconocido")
+                mag_prev = str(foto_anterior.get("magnitud_fisica") or "No determinada")
+                obs_prev_txt = "; ".join(obs_acumuladas_previas[-8:]) or "Sin observaciones previas"
+                bloque_contexto_previo = (
+                    "\nCONTEXTO DE FOTOGRAFÍA PREVIA EN ESTA SESIÓN:\n"
+                    f"- Modelo anterior probable: {mod_prev}\n"
+                    f"- Magnitud anterior: {mag_prev}\n"
+                    f"- Observaciones acumuladas previas: {obs_prev_txt}\n"
+                    "Evalúa primero si esta nueva imagen muestra EL MISMO módulo físico desde otro ángulo/zoom "
+                    "o si se trata de UN MÓDULO/SENSOR DISTINTO, y refleja eso en 'mismo_sensor_que_anterior'.\n"
+                )
+
             prompt = (
                 "Eres un ingeniero de instrumentación electrónica. Analiza esta fotografía "
-                "de un módulo sensor o datasheet.\n"
-                "REGLAS:\n"
+                "de un módulo electrónico, sensor o datasheet para el sistema Mayrin.\n"
+                "CONTEXTO DEL HARDWARE DE MAYRIN:\n"
+                "- Lee señales de entrada en el pin GPIO32 (ADC1 a 3.3 V con resistencia pulldown de 47 kΩ).\n"
+                "- SOLO sirven SENSORES DE ENTRADA que midan una magnitud física (preferiblemente salida analógica "
+                "continua AO o S, o detección discreta interpretable).\n"
+                "- NO sirven actuadores ni emisores (ej. KY-008 láser, KY-009/KY-011 LED, buzzers, relés).\n"
+                + bloque_contexto_previo +
+                "REGLAS DE ANÁLISIS:\n"
                 "1. Separa estrictamente los hechos visibles del veredicto preliminar.\n"
-                "2. Presta especial atención a los módulos tipo kit (PCB con LM393 SOIC-8, "
-                "potenciómetro W 104 y pines AO/G/+/DO): verifica si el elemento sensor "
-                "en el extremo superior tiene 3 terminales planos tipo TO-92 (ej. Hall 49E -> KY-024) "
-                "o 2 terminales (ej. fotodiodo IR/flama KY-026, reed KY-025, termistor KY-028).\n"
-                "3. Emite un veredicto preliminar honesto con porcentaje de seguridad (0 a 100).\n"
-                "3b. Evalúa SIEMPRE si el módulo es realmente un sensor o si es un actuador/emisor "
-                "(láser KY-008, LED KY-009/KY-011, buzzer, relé) y si sirve para Mayrin "
-                "(entrada GPIO32 ADC máx 3.3V con pulldown 47 kΩ a GND). Marca es_foto_sensor_fisico=false "
-                "si la imagen es una captura de datasheet o tabla y no una foto del módulo físico.\n"
-                "4. Responde ÚNICAMENTE con un JSON válido (sin markdown ni bloques de código):\n"
+                "2. En módulos tipo kit (PCB con LM393 SOIC-8, potenciómetro W 104 y pines AO/G/+/DO): verifica si "
+                "el elemento sensor tiene 3 terminales planos tipo TO-92 (ej. Hall 49E -> KY-024) o 2 terminales "
+                "(ej. fotodiodo IR/flama KY-026, reed KY-025, termistor KY-028), o si es un emisor/actuador.\n"
+                "3. Evalúa 'claridad_visual_pct' (0 a 100): qué tan nítida, bien iluminada, enfocada y evidente "
+                "es esta fotografía para usarla como imagen principal de ficha técnica.\n"
+                "4. Evalúa 'necesita_mas_fotos' (true/false): marca true SOLO si falta ver algún ángulo, matrícula "
+                "de integrado, pines o elemento sensor clave para identificarlo con certeza; si ya es suficientemente "
+                "claro (sola o combinada con los ángulos previos), marca false.\n"
+                "5. Responde ÚNICAMENTE con un JSON válido (sin markdown ni bloques de código):\n"
                 "{\n"
+                '  "mismo_sensor_que_anterior": true,\n'
+                '  "es_foto_sensor_fisico": true,\n'
+                '  "claridad_visual_pct": 0,\n'
+                '  "necesita_mas_fotos": false,\n'
+                '  "detalle_foto_requerida": "Qué ángulo o componente enfocar si necesita_mas_fotos es true, o vacío si es false",\n'
                 '  "observaciones_clave": ["observación breve 1", "observación breve 2"],\n'
                 '  "veredicto_preliminar": {\n'
-                '    "modelo_probable": "Nombre del sensor/módulo o Desconocido",\n'
+                '    "modelo_probable": "Nombre del módulo o Desconocido",\n'
+                '    "categoria_componente": "sensor_entrada | actuador_o_emisor | componente_pasivo | desconocido",\n'
+                '    "compatible_con_mayrin": "si | parcial | no | desconocido",\n'
+                '    "motivo_compatibilidad": "Por qué sirve o no sirve para el canal GPIO32 de Mayrin",\n'
                 '    "seguridad_pct": 0,\n'
                 '    "alternativas": ["alternativa 1"],\n'
-                '    "magnitud_fisica": "ej. Campo magnético (T / mT / G)",\n'
+                '    "magnitud_fisica": "ej. Campo magnético (T / mT / G) o Ninguna (actuador/emisor)",\n'
                 '    "pines_salida": "ej. AO (señal analógica), DO (digital), + (VCC), G (GND)",\n'
-                '    "tipo_formula": "lineal | polinomica | exponencial | logaritmica | steinhart_hart | por_tramos",\n'
-                '    "ecuacion_sugerida": "ej. B = (V_out - V_0) / S",\n'
-                '    "por_confirmar": "qué dato falta validar (ej. matrícula 49E o prueba con imán)",\n'
-                '    "es_foto_sensor_fisico": true,\n'
-                '    "categoria_componente": "sensor_analogico | sensor_digital_binario | actuador_o_emisor | modulo_auxiliar | desconocido",\n'
-                '    "compatible_con_mayrin": "si | parcialmente | no",\n'
-                '    "motivo_compatibilidad": "Si NO es un sensor indica qué componente es y por qué no sirve en GPIO32 (3.3V, pulldown 47k)."\n'
+                '    "tipo_formula": "lineal | polinomica | exponencial | logaritmica | steinhart_hart | por_tramos | no_aplica",\n'
+                '    "ecuacion_sugerida": "ej. B = (V_out - V_0) / S o No aplica",\n'
+                '    "por_confirmar": "qué dato falta validar"\n'
                 "  }\n"
                 "}"
             )
@@ -9547,17 +9797,55 @@ class TelegramManager:
             if not isinstance(vp, dict):
                 vp = {}
 
-            resumen_guardado = json.dumps(analisis, ensure_ascii=False)
-            sesion.setdefault("evidencias_visuales", []).append(resumen_guardado[:8000])
-            sesion["veredicto_preliminar_foto"] = copy.deepcopy(vp)
+            modelo_prob = str(vp.get("modelo_probable") or "Desconocido").strip()
+            magnitud = str(vp.get("magnitud_fisica") or "No determinada").strip()
 
-            modelo_prob = str(vp.get("modelo_probable") or "Desconocido")
-            seguridad = vp.get("seguridad_pct", 0)
+            # Determinar si es otro ángulo del mismo sensor o un sensor completamente distinto
+            es_mismo_sensor = True
+            aviso_cambio_sensor = False
+            if isinstance(foto_anterior, dict):
+                flag_ia = analisis.get("mismo_sensor_que_anterior")
+                if isinstance(flag_ia, bool):
+                    es_mismo_sensor = flag_ia
+
+                prev_norm = self._normalizar(str(foto_anterior.get("modelo_probable") or ""))
+                new_norm = self._normalizar(modelo_prob)
+                invalidos = {"", "desconocido", "no determinado", "nodeterminado", "sin nombre"}
+                if prev_norm not in invalidos and new_norm not in invalidos:
+                    if prev_norm not in new_norm and new_norm not in prev_norm:
+                        es_mismo_sensor = False
+
+                if not es_mismo_sensor:
+                    sesion["evidencias_visuales"] = []
+                    sesion["fotos_candidatas"] = []
+                    sesion["observaciones_fotos_sensor"] = []
+                    if sesion.pop("_autofill_foto", False) and isinstance(sesion.get("respuestas"), dict):
+                        sesion["respuestas"].pop("referencia", None)
+                        sesion["respuestas"].pop("magnitud", None)
+                        if str(sesion["respuestas"].get("descripcion") or "").startswith("Confirmado desde foto:"):
+                            sesion["respuestas"].pop("descripcion", None)
+                    aviso_cambio_sensor = True
+
+            categoria = str(vp.get("categoria_componente") or "desconocido").strip().lower()
+            compatible = str(vp.get("compatible_con_mayrin") or "desconocido").strip().lower()
+            motivo_comp = str(vp.get("motivo_compatibilidad") or "").strip()
+
             try:
-                seguridad = max(0, min(100, int(round(float(seguridad)))))
+                seguridad = max(0, min(100, int(round(float(vp.get("seguridad_pct", 0))))))
             except (TypeError, ValueError):
                 seguridad = 0
-            magnitud = str(vp.get("magnitud_fisica") or "No determinada")
+
+            try:
+                claridad = max(0, min(100, int(round(float(analisis.get("claridad_visual_pct", seguridad))))))
+            except (TypeError, ValueError):
+                claridad = seguridad
+
+            es_sensor_fisico = bool(
+                analisis.get("es_foto_sensor_fisico", vp.get("es_foto_sensor_fisico", True))
+            )
+            necesita_mas_fotos = bool(analisis.get("necesita_mas_fotos", False))
+            detalle_foto_req = str(analisis.get("detalle_foto_requerida") or "").strip()
+
             pines = str(vp.get("pines_salida") or "No determinados")
             tipo_formula = str(vp.get("tipo_formula") or "Por definir")
             ecuacion = str(vp.get("ecuacion_sugerida") or "Por confirmar con datasheet")
@@ -9566,25 +9854,51 @@ class TelegramManager:
                 str(a).strip() for a in (vp.get("alternativas") or []) if str(a).strip()
             ]
 
-            categoria_vp = str(vp.get("categoria_componente") or "desconocido").strip()
-            compatible_vp = str(vp.get("compatible_con_mayrin") or "desconocido").strip().lower()
-            motivo_comp_vp = str(vp.get("motivo_compatibilidad") or "").strip()
+            resumen_guardado = json.dumps(analisis, ensure_ascii=False)
+            sesion.setdefault("evidencias_visuales", []).append(resumen_guardado[:8000])
+            sesion.setdefault("observaciones_fotos_sensor", []).extend(observaciones[:8])
+            sesion["veredicto_preliminar_foto"] = copy.deepcopy(vp)
+
             try:
                 ruta_guardar = str(Path(ruta).resolve().relative_to(Path.cwd().resolve())).replace("\\", "/")
             except ValueError:
                 ruta_guardar = f"evidencias_sensores/{Path(ruta).name}"
+
             sesion.setdefault("fotos_candidatas", []).append({
                 "ruta": ruta_guardar,
                 "modelo_probable": modelo_prob,
+                "magnitud_fisica": magnitud,
                 "seguridad_pct": seguridad,
-                "es_foto_sensor_fisico": bool(vp.get("es_foto_sensor_fisico", True)),
+                "claridad_visual_pct": claridad,
+                "es_foto_sensor_fisico": es_sensor_fisico,
                 "confirmada_por_usuario": False,
+                "observaciones": observaciones[:8],
             })
+            total_angulos = len(sesion["fotos_candidatas"])
 
-            lineas = [
-                "📷 <b>Fotografía analizada y guardada en esta sesión.</b>",
-                "<i>Usaré esta deducción como evidencia para el veredicto final.</i>\n"
-            ]
+            similares = await asyncio.to_thread(
+                self._buscar_sensores_similares_registrados,
+                modelo=modelo_prob,
+                magnitud=magnitud,
+                observaciones=sesion.get("observaciones_fotos_sensor") or observaciones
+            )
+
+            lineas = []
+            if aviso_cambio_sensor:
+                lineas.append(
+                    "🔄 <b>Nuevo sensor detectado:</b> Este módulo es distinto al anterior, "
+                    "así que descarté las fotos previas y me quedo con este sensor.\n"
+                )
+            elif total_angulos > 1:
+                lineas.append(
+                    f"📷 <b>Fotografía analizada (Ángulo #{total_angulos} acumulado del mismo sensor).</b>"
+                )
+                lineas.append(
+                    "<i>Combinaré todos los ángulos de este sensor para el veredicto final.</i>\n"
+                )
+            else:
+                lineas.append("📷 <b>Fotografía analizada y guardada en esta sesión.</b>")
+                lineas.append("<i>Usaré esta deducción como evidencia para el veredicto final.</i>\n")
 
             if observaciones:
                 lineas.append("<b>Observaciones clave:</b>")
@@ -9592,8 +9906,27 @@ class TelegramManager:
                     lineas.append(f"• {html.escape(obs)}")
                 lineas.append("")
 
-            lineas.append(f"🎯 <b>Veredicto preliminar (Seguridad: {seguridad}%):</b>")
-            lineas.append(f"• <b>Sensor probable:</b> {html.escape(modelo_prob)}")
+            etiqueta_cat = {
+                "sensor_entrada": "Sensor de entrada",
+                "actuador_o_emisor": "Actuador / emisor (NO es sensor)",
+                "componente_pasivo": "Componente pasivo / auxiliar",
+                "desconocido": "Por confirmar",
+            }.get(categoria, categoria)
+            etiqueta_comp = {
+                "si": "✅ Compatible con Mayrin",
+                "parcial": "⚠️ Compatibilidad parcial / limitada",
+                "no": "❌ NO compatible con Mayrin",
+                "desconocido": "❓ Por determinar",
+            }.get(compatible, compatible)
+
+            lineas.append(
+                f"🎯 <b>Veredicto preliminar (Seguridad: {seguridad}% | Claridad de foto: {claridad}%):</b>"
+            )
+            lineas.append(f"• <b>Tipo de módulo:</b> {html.escape(etiqueta_cat)}")
+            lineas.append(f"• <b>Compatibilidad con Mayrin:</b> {html.escape(etiqueta_comp)}")
+            if motivo_comp:
+                lineas.append(f"• <b>Dictamen:</b> {html.escape(motivo_comp)}")
+            lineas.append(f"• <b>Módulo probable:</b> {html.escape(modelo_prob)}")
             if alternativas:
                 lineas.append(
                     f"• <b>Alternativas posibles:</b> {html.escape(', '.join(alternativas[:3]))}"
@@ -9605,18 +9938,40 @@ class TelegramManager:
                 f"(<code>{html.escape(ecuacion)}</code>)"
             )
             lineas.append(f"• <b>Falta confirmar:</b> {html.escape(por_confirmar)}")
-            mapa_comp_vp = {
-                "si": "✅ Sí sirve para Mayrin",
-                "parcialmente": "⚠️ Sirve parcialmente / con reservas",
-                "no": "❌ NO sirve para Mayrin",
-            }
-            etiq_comp_vp = mapa_comp_vp.get(compatible_vp, "❓ Por determinar")
-            lineas.append(f"• <b>Tipo de módulo:</b> {html.escape(categoria_vp)}")
-            lineas.append(f"• <b>Compatibilidad con Mayrin:</b> {etiq_comp_vp}")
-            if motivo_comp_vp:
-                lineas.append(f"• <b>Dictamen:</b> {html.escape(motivo_comp_vp)}")
 
-            # Si estamos dentro del cuestionario (opción 1), ofrecer corrección o seguir ya mismo
+            if similares:
+                lineas.append("\n🗂️ <b>Posible sensor ya registrado en memoria:</b>")
+                for sim in similares[:3]:
+                    ref_s = html.escape(str(sim.get("referencia") or "Sensor"))
+                    sid_s = str(sim.get("sensor_id") or "").strip()
+                    pin_s = str(sim.get("pin") or "").strip()
+                    prob_s = int(sim.get("probabilidad_pct") or 0)
+                    extra_s = []
+                    if sid_s:
+                        extra_s.append(f"Unidad: <code>{html.escape(sid_s)}</code>")
+                    if pin_s:
+                        extra_s.append(f"Pin: <code>{html.escape(pin_s)}</code>")
+                    extra_s.append(f"Coincidencia: {prob_s}%")
+                    lineas.append(f"• <b>{ref_s}</b> ({' | '.join(extra_s)})")
+                lineas.append(
+                    "<i>Si corresponde al mismo sensor físico ya registrado, puedes consultarlo en la "
+                    "<b>Opción 2</b> o escribir <b>cancelar</b>; si es una unidad nueva, continúa normalmente.</i>"
+                )
+
+            if necesita_mas_fotos:
+                guia_foto = detalle_foto_req or "un acercamiento más nítido de la matrícula del chip y los pines"
+                lineas.append(
+                    f"\n📸 <b>Necesito otra fotografía:</b> {html.escape(guia_foto)}"
+                )
+                lineas.append(
+                    "<i>Envía esa nueva foto para acumularla a este sensor, o responde abajo si deseas continuar así.</i>"
+                )
+            else:
+                lineas.append(
+                    "\n✅ <b>Evidencia visual suficiente:</b> No necesito más fotos de otros ángulos; "
+                    "ya puedes escribir <b>confirmar</b> para seguir con el registro."
+                )
+
             if "paso" in sesion:
                 sesion["esperando_revision_veredicto_foto"] = True
                 preguntas = self._preguntas_identificacion()
@@ -9626,9 +9981,10 @@ class TelegramManager:
                     if isinstance(paso_actual, int) and 0 <= paso_actual < len(preguntas)
                     else ""
                 )
-                lineas.append("\n<b>¿Es correcto este veredicto preliminar?</b>")
-                lineas.append("• Escribe <b>confirmar</b> si es correcto (precargo los datos y seguimos).")
-                lineas.append("• Si algo está mal, <b>dime qué corregir</b> (ej. <i>\"es un KY-024 magnético de 3 pines, no óptico\"</i>).")
+                lineas.append("\n<b>¿Qué deseas hacer ahora?</b>")
+                lineas.append("• Escribe <b>confirmar</b> si el veredicto es correcto (precargo los datos y seguimos).")
+                lineas.append("• Si algo está mal, <b>dime qué corregir</b> (ej. <i>\"es un KY-024 magnético de 3 pines\"</i>).")
+                lineas.append("• Envía <b>otra foto</b> del mismo sensor si quieres agregar otro ángulo.")
                 lineas.append("• O escribe <b>continuar</b> para seguir con las preguntas.")
                 if pregunta_siguiente:
                     lineas.append(f"\n📌 <b>Pregunta actual:</b>\n{html.escape(pregunta_siguiente)}")
@@ -9642,6 +9998,7 @@ class TelegramManager:
                 "📷 La fotografía quedó guardada, pero no pude analizarla "
                 "automáticamente. Puedes continuar describiendo el sensor."
             )
+
 
     async def _finalizar_cuestionario_identificacion(self, update, usuario_id):
 
