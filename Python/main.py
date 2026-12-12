@@ -19,6 +19,7 @@ from datasheet_manager import DatasheetManager
 from mqtt_manager import MQTTManager
 from telegram_manager import TelegramManager
 from admin_api import AdminAPI
+from dashboard_web import registrar_rutas_dashboard
 
 
 class Mayrin:
@@ -317,6 +318,25 @@ class Mayrin:
                 8000
             )
         )
+
+        # Montar dashboard web embebido sobre la app FastAPI existente
+        try:
+            _api_obj = getattr(self, 'admin_api', None)
+            _app_dash = getattr(_api_obj, 'app', None) if _api_obj is not None else None
+            if _app_dash is None and _api_obj is not None:
+                from fastapi import FastAPI as _FastAPI
+                _app_dash = next((v for v in vars(_api_obj).values() if isinstance(v, _FastAPI)), None)
+            if _app_dash is not None:
+                registrar_rutas_dashboard(
+                    _app_dash,
+                    sensor_manager=getattr(self, 'sensor_manager', None),
+                    telegram_manager=getattr(self, 'telegram_manager', None),
+                    mqtt_manager=getattr(self, 'mqtt_manager', None),
+                    identificador_sensores=getattr(self, 'identificador_sensores', None),
+                    config=getattr(self, 'config', None),
+                )
+        except Exception:
+            logging.getLogger('Mayrin').exception('No se pudo montar el dashboard web.')
 
         config_uvicorn = uvicorn.Config(
             app=self.admin_api.app,
