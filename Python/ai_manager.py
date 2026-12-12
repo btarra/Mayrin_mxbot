@@ -1421,6 +1421,10 @@ class AIManager:
                 0.49
             )
 
+        if isinstance(identificacion, dict):
+            identificacion.setdefault("categoria_componente", "desconocido")
+            identificacion.setdefault("compatible_con_mayrin", "desconocido")
+            identificacion.setdefault("motivo_compatibilidad", "Sin evaluación de compatibilidad disponible.")
         return identificacion
 
     # ==================================================
@@ -2377,10 +2381,17 @@ Utiliza esta estructura:
     "confianza": 0.0,
     "justificacion": "",
     "evidencias": [],
+    "categoria_componente": "sensor_analogico | sensor_digital_binario | actuador_o_emisor | modulo_auxiliar | desconocido",
+    "compatible_con_mayrin": "si | parcialmente | no",
+    "motivo_compatibilidad": "Explicacion tecnica directa. Si NO es un sensor, indica que componente es (ej. emisor laser KY-008, LED KY-009/KY-011, buzzer, rele) y por que no sirve en GPIO32 (ADC 3.3V con pulldown 47k)."
     "alternativas": [],
     "datos_faltantes": [],
     "pruebas_recomendadas": []
 }}
+
+    EVALUACION DE COMPATIBILIDAD Y NATURALEZA DEL MODULO (OBLIGATORIO):
+    - Determina primero si es realmente un sensor o un actuador/emisor/modulo auxiliar (laser KY-008, LED KY-009/KY-011, buzzer, rele).
+    - Evalua si sirve para Mayrin en GPIO32 (ADC 12 bits, max 3.3V, pulldown externa 47 kOhm a GND, muestreo ~1 Hz).
 
 REGLAS PARA LOS CAMPOS BOOLEANOS:
 
@@ -2407,6 +2418,10 @@ No deduzcas estos estados a partir de un simple voltaje.
 No agregues texto fuera del JSON.
 """
 
+        if isinstance(instrucciones, dict):
+            instrucciones.setdefault("categoria_componente", "desconocido")
+            instrucciones.setdefault("compatible_con_mayrin", "desconocido")
+            instrucciones.setdefault("motivo_compatibilidad", "Sin evaluación de compatibilidad disponible.")
         return instrucciones
 
     # ==================================================
