@@ -32,6 +32,20 @@ from telegram.ext import (
 )
 
 
+ESPECIFICACIONES_SENSOR_MAYRIN = (
+    "📋 <b>Especificaciones del sensor compatible con Mayrin:</b>\n"
+    "• <b>Función:</b> Debe ser un <b>sensor de entrada</b> que mida una magnitud física "
+    "(no actuadores ni emisores como LED, láser, buzzers o relés).\n"
+    "• <b>Tipo de señal:</b> Preferiblemente salida <b>analógica continua</b> (pines <code>AO</code> o <code>S</code>). "
+    "Los interruptores binarios (<code>ON/OFF</code>) o sensores de muestreo rápido (audio/pulso cardíaco) "
+    "no entregan una magnitud física continua en este canal.\n"
+    "• <b>Voltaje:</b> Alimentación y señal máxima de <b>3.3 V</b> (nunca conectar 5 V directos al ESP32).\n"
+    "• <b>Conexión:</b> Salida conectada al pin <b>GPIO32</b> (ADC1 con resistencia <i>pulldown</i> de 47 kΩ a GND; "
+    "referencia desconectado ~142–147 mV).\n\n"
+    "📷 <i>Recuerda: puedes enviar una foto del módulo en cualquier pregunta (1/9 a 9/9) para analizarlo.</i>"
+)
+
+
 class TelegramManager:
 
     COOLDOWN_ALERTA_SEGUNDOS = 25
@@ -3729,6 +3743,123 @@ class TelegramManager:
 
         return list(catalogo.values())
 
+    def _seleccionar_mejor_foto_sensor(self, sesion, modelo_final):
+        candidatas = [
+            f for f in (sesion.get("fotos_candidatas") or [])
+            if isinstance(f, dict) and f.get("ruta") and f.get("es_foto_sensor_fisico", True)
+        ]
+        if not candidatas:
+            return ""
+        modelo_norm = self._normalizar(modelo_final or "")
+
+        def puntaje(item):
+            prob_norm = self._normalizar(item.get("modelo_probable") or "")
+            coincide = bool(
+                modelo_norm and prob_norm
+                and (modelo_norm in prob_norm or prob_norm in modelo_norm)
+            )
+            confirmada = bool(item.get("confirmada_por_usuario"))
+            seguridad = int(item.get("seguridad_pct") or 0)
+            return (1 if coincide else 0, 1 if confirmada else 0, seguridad)
+
+        mejor = max(candidatas, key=puntaje)
+        return str(mejor.get("ruta") or "").strip()
+
+    def _resolver_ruta_foto_sensor(self, doc_info):
+        """Busca la foto principal en la ficha o en evidencias previas y valida que exista en disco."""
+        posibles = []
+        for fuente in (doc_info.get("ficha"), doc_info.get("identificacion"), doc_info):
+            if not isinstance(fuente, dict):
+                continue
+            if fuente.get("foto_referencia"):
+                posibles.append(str(fuente["foto_referencia"]))
+            for clave_lista in ("archivos", "evidencias", "imagenes"):
+                for item in (fuente.get(clave_lista) or []):
+                    if isinstance(item, dict) and item.get("ruta"):
+                        posibles.append(str(item["ruta"]))
+                    elif isinstance(item, str):
+                        posibles.append(item)
+
+        extensiones_img = {".jpg", ".jpeg", ".png", ".webp"}
+        for ruta_raw in posibles:
+            nombre = Path(ruta_raw.replace("\\", "/")).name
+            if Path(nombre).suffix.lower() not in extensiones_img:
+                continue
+            p_directa = Path(ruta_raw)
+            if p_directa.is_file():
+                return p_directa
+            p_local = Path("evidencias_sensores") / nombre
+            if p_local.is_file():
+                return p_local
+        return None
+
+    async def _enviar_dictamen_compatibilidad_final(self, update, analisis, sesion):
+        if isinstance(analisis, str):
+            try:
+                _limpio = re.sub(r"^```(?:json)?\s*|\s*```$", "", analisis.strip(), flags=re.IGNORECASE).strip()
+                analisis = json.loads(_limpio)
+            except Exception:
+                analisis = {}
+        if isinstance(analisis, dict) and isinstance(analisis.get("analisis"), str):
+            try:
+                _sub = re.sub(r"^```(?:json)?\s*|\s*```$", "", analisis["analisis"].strip(), flags=re.IGNORECASE).strip()
+                _sub_d = json.loads(_sub)
+                if isinstance(_sub_d, dict):
+                    analisis = {**_sub_d, **analisis}
+            except Exception:
+                pass
+        elif isinstance(analisis, dict) and isinstance(analisis.get("analisis"), dict):
+            analisis = {**analisis["analisis"], **analisis}
+        if not isinstance(analisis, dict):
+            analisis = {}
+        vp_foto = (sesion.get("veredicto_preliminar_foto") or {}) if isinstance(sesion, dict) else {}
+        categoria = str(analisis.get("categoria_componente") or vp_foto.get("categoria_componente") or "desconocido").strip()
+        compatible = str(analisis.get("compatible_con_mayrin") or vp_foto.get("compatible_con_mayrin") or "desconocido").strip().lower()
+        motivo_comp = str(analisis.get("motivo_compatibilidad") or vp_foto.get("motivo_compatibilidad") or "").strip()
+
+        mapa_compatibilidad = {
+            "si": "✅ Sí sirve para Mayrin",
+            "parcialmente": "⚠️ Sirve parcialmente / con reservas",
+            "no": "❌ NO sirve para Mayrin",
+        }
+        etiqueta_compatibilidad = mapa_compatibilidad.get(compatible, "❓ Por determinar")
+
+        lineas = [
+            "🔎 <b>Evaluación de compatibilidad con Mayrin</b>",
+            f"• <b>Clasificación del módulo:</b> {html.escape(categoria)}",
+            f"• <b>Compatibilidad con Mayrin:</b> {etiqueta_compatibilidad}",
+        ]
+        if motivo_comp:
+            lineas.append(f"• <b>Dictamen técnico:</b> {html.escape(motivo_comp)}")
+        await self._enviar_html(update, "\n".join(lineas))
+
+        if compatible == "no" or categoria == "actuador_o_emisor":
+            await self._enviar_html(
+                update,
+                "🚫 <b>Módulo incompatible o no es un sensor.</b>\n"
+                f"{html.escape(motivo_comp or 'Este componente no entrega una señal de sensor válida para GPIO32.')}\n\n"
+                "No se recomienda activarlo para monitoreo. Escribe <b>no</b> para descartarlo "
+                "(o <b>sí</b> únicamente si deseas conservar esta nota técnica en el historial)."
+            )
+
+    def _aplicar_foto_referencia_en_fichas(self, flujo, referencia, sensor_id=None):
+        if not isinstance(flujo, dict):
+            return
+        foto_ganadora = self._seleccionar_mejor_foto_sensor(flujo, referencia)
+        if not foto_ganadora:
+            return
+        claves = []
+        if sensor_id:
+            claves.append(str(sensor_id))
+        if referencia:
+            claves.append(self._normalizar_id_sensor(referencia))
+            claves.append(str(referencia))
+        for clave in claves:
+            ficha = self.fichas_sensores.get(clave)
+            if isinstance(ficha, dict):
+                ficha["foto_referencia"] = foto_ganadora
+
+
     def _buscar_documentacion_sensor_registrado(self, consulta_usuario):
         consulta_usuario = str(consulta_usuario or "").strip()
         if not consulta_usuario:
@@ -4963,6 +5094,13 @@ class TelegramManager:
                     anterior = copy.deepcopy(self.fichas_sensores.get(sensor_id))
                     self.fichas_sensores[sensor_id] = ficha_individual
                     try:
+                        _flujo_foto = locals().get("flujo") or (self.flujos_confirmacion_sensor.get(locals()["usuario_id"]) if "usuario_id" in locals() else None)
+                        if isinstance(_flujo_foto, dict):
+                            self._aplicar_foto_referencia_en_fichas(
+                                _flujo_foto,
+                                _flujo_foto.get("referencia") or _flujo_foto.get("modelo") or "",
+                                _flujo_foto.get("sensor_id") or locals().get("sensor_id")
+                            )
                         self._guardar_fichas()
                     except Exception:
                         if anterior is None:
@@ -8127,6 +8265,21 @@ class TelegramManager:
                     if doc_info.get("encontrado"):
                         detalle_html = self._formatear_detalle_tecnico_sensor(doc_info)
                         await self._enviar_html(update, detalle_html)
+                        ruta_foto = await asyncio.to_thread(self._resolver_ruta_foto_sensor, doc_info)
+                        if ruta_foto is not None:
+                            ref_sensor = str(
+                                (doc_info.get("ficha") or {}).get("referencia")
+                                or doc_info.get("referencia")
+                                or "Sensor registrado"
+                            )
+                            try:
+                                with ruta_foto.open("rb") as img:
+                                    await update.message.reply_photo(
+                                        photo=img,
+                                        caption=f"📷 Fotografía de referencia guardada: {ref_sensor}"
+                                    )
+                            except Exception:
+                                self.logger.exception("No se pudo enviar la fotografía de referencia en Opción 2.")
                         return
 
                     if doc_info.get("ambiguo"):
@@ -8648,6 +8801,7 @@ class TelegramManager:
             "creado": datetime.now(timezone.utc).isoformat()
         }
 
+        await self._enviar_html(update, ESPECIFICACIONES_SENSOR_MAYRIN)
         await self._responder_telegram(
             update,
             "🧠 <b>IDENTIFICACIÓN Y CARACTERIZACIÓN DE SENSORES</b>\n\n"
@@ -8769,6 +8923,8 @@ class TelegramManager:
                 sesion["evidencias_visuales"].append(
                     f"[CONFIRMACIÓN DEL USUARIO]: El usuario confirmó el veredicto preliminar ({modelo_vp})."
                 )
+                if sesion.get("fotos_candidatas"):
+                    sesion["fotos_candidatas"][-1]["confirmada_por_usuario"] = True
 
                 # Saltar preguntas ya respondidas por la foto/confirmación
                 while paso_actual < len(preguntas):
@@ -9315,6 +9471,10 @@ class TelegramManager:
                 "en el extremo superior tiene 3 terminales planos tipo TO-92 (ej. Hall 49E -> KY-024) "
                 "o 2 terminales (ej. fotodiodo IR/flama KY-026, reed KY-025, termistor KY-028).\n"
                 "3. Emite un veredicto preliminar honesto con porcentaje de seguridad (0 a 100).\n"
+                "3b. Evalúa SIEMPRE si el módulo es realmente un sensor o si es un actuador/emisor "
+                "(láser KY-008, LED KY-009/KY-011, buzzer, relé) y si sirve para Mayrin "
+                "(entrada GPIO32 ADC máx 3.3V con pulldown 47 kΩ a GND). Marca es_foto_sensor_fisico=false "
+                "si la imagen es una captura de datasheet o tabla y no una foto del módulo físico.\n"
                 "4. Responde ÚNICAMENTE con un JSON válido (sin markdown ni bloques de código):\n"
                 "{\n"
                 '  "observaciones_clave": ["observación breve 1", "observación breve 2"],\n'
@@ -9326,7 +9486,11 @@ class TelegramManager:
                 '    "pines_salida": "ej. AO (señal analógica), DO (digital), + (VCC), G (GND)",\n'
                 '    "tipo_formula": "lineal | polinomica | exponencial | logaritmica | steinhart_hart | por_tramos",\n'
                 '    "ecuacion_sugerida": "ej. B = (V_out - V_0) / S",\n'
-                '    "por_confirmar": "qué dato falta validar (ej. matrícula 49E o prueba con imán)"\n'
+                '    "por_confirmar": "qué dato falta validar (ej. matrícula 49E o prueba con imán)",\n'
+                '    "es_foto_sensor_fisico": true,\n'
+                '    "categoria_componente": "sensor_analogico | sensor_digital_binario | actuador_o_emisor | modulo_auxiliar | desconocido",\n'
+                '    "compatible_con_mayrin": "si | parcialmente | no",\n'
+                '    "motivo_compatibilidad": "Si NO es un sensor indica qué componente es y por qué no sirve en GPIO32 (3.3V, pulldown 47k)."\n'
                 "  }\n"
                 "}"
             )
@@ -9402,6 +9566,21 @@ class TelegramManager:
                 str(a).strip() for a in (vp.get("alternativas") or []) if str(a).strip()
             ]
 
+            categoria_vp = str(vp.get("categoria_componente") or "desconocido").strip()
+            compatible_vp = str(vp.get("compatible_con_mayrin") or "desconocido").strip().lower()
+            motivo_comp_vp = str(vp.get("motivo_compatibilidad") or "").strip()
+            try:
+                ruta_guardar = str(Path(ruta).resolve().relative_to(Path.cwd().resolve())).replace("\\", "/")
+            except ValueError:
+                ruta_guardar = f"evidencias_sensores/{Path(ruta).name}"
+            sesion.setdefault("fotos_candidatas", []).append({
+                "ruta": ruta_guardar,
+                "modelo_probable": modelo_prob,
+                "seguridad_pct": seguridad,
+                "es_foto_sensor_fisico": bool(vp.get("es_foto_sensor_fisico", True)),
+                "confirmada_por_usuario": False,
+            })
+
             lineas = [
                 "📷 <b>Fotografía analizada y guardada en esta sesión.</b>",
                 "<i>Usaré esta deducción como evidencia para el veredicto final.</i>\n"
@@ -9426,6 +9605,16 @@ class TelegramManager:
                 f"(<code>{html.escape(ecuacion)}</code>)"
             )
             lineas.append(f"• <b>Falta confirmar:</b> {html.escape(por_confirmar)}")
+            mapa_comp_vp = {
+                "si": "✅ Sí sirve para Mayrin",
+                "parcialmente": "⚠️ Sirve parcialmente / con reservas",
+                "no": "❌ NO sirve para Mayrin",
+            }
+            etiq_comp_vp = mapa_comp_vp.get(compatible_vp, "❓ Por determinar")
+            lineas.append(f"• <b>Tipo de módulo:</b> {html.escape(categoria_vp)}")
+            lineas.append(f"• <b>Compatibilidad con Mayrin:</b> {etiq_comp_vp}")
+            if motivo_comp_vp:
+                lineas.append(f"• <b>Dictamen:</b> {html.escape(motivo_comp_vp)}")
 
             # Si estamos dentro del cuestionario (opción 1), ofrecer corrección o seguir ya mismo
             if "paso" in sesion:
@@ -9787,10 +9976,13 @@ class TelegramManager:
                     "creado": datetime.now(timezone.utc).isoformat()
                 }
                 self.flujos_confirmacion_sensor[usuario_id] = flujo_conv
+                if isinstance(self.flujos_confirmacion_sensor.get(usuario_id), dict):
+                    self.flujos_confirmacion_sensor[usuario_id]["fotos_candidatas"] = copy.deepcopy(sesion.get("fotos_candidatas") or [])
 
             await self._enviar_texto(update, contenido)
 
             if flujo_conv["etapa"] == "esperando_confirmacion_identidad":
+                await self._enviar_dictamen_compatibilidad_final(update, identificacion, sesion)
                 await self._responder_telegram(
                     update,
                     "🧾 <b>Propuesta de identificación</b>\n\n"
