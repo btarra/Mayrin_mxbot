@@ -3725,6 +3725,19 @@ class TelegramManager:
                             **copy.deepcopy(ficha_modelo.get("perfil_tecnico") or {}),
                             **perfil
                         }
+                        ficha_mod_dict = ficha_modelo.get("ficha")
+                        if isinstance(ficha_mod_dict, dict):
+                            if not isinstance(ficha_fisica, dict):
+                                ficha_fisica = copy.deepcopy(ficha_mod_dict)
+                                ficha_fisica["sensor_id"] = sid
+                            elif (
+                                not ficha_fisica.get("modelo_conversion")
+                                and ficha_mod_dict.get("modelo_conversion")
+                            ):
+                                ficha_fisica = copy.deepcopy(ficha_fisica)
+                                ficha_fisica["modelo_conversion"] = copy.deepcopy(
+                                    ficha_mod_dict["modelo_conversion"]
+                                )
 
                     catalogo[f"sensor:{self._normalizar_id_sensor(sid)}"] = {
                         "clave": sid,
@@ -3740,6 +3753,16 @@ class TelegramManager:
                         "identificacion": copy.deepcopy(registro),
                         "perfil_tecnico": copy.deepcopy(perfil)
                     }
+
+        # Ocultar fichas de modelo sueltas si ya existe unidad fisica confirmada del mismo modelo
+        modelos_con_unidad = {
+            self._normalizar_id_sensor(item.get("referencia") or "")
+            for item in catalogo.values()
+            if isinstance(item, dict) and item.get("fuente") == "sensor_fisico"
+        }
+        for ref_norm in modelos_con_unidad:
+            if ref_norm:
+                catalogo.pop(f"modelo:{ref_norm}", None)
 
         return list(catalogo.values())
 
@@ -6533,6 +6556,14 @@ class TelegramManager:
     # MENÚ PRINCIPAL (6 OPCIONES BASE + OPCIÓN 7 DINÁMICA + OPCIÓN 8)
     # --------------------------------------------------
 
+    def _obtener_url_dashboard(self):
+        try:
+            from dashboard_web import obtener_url_dashboard
+            return obtener_url_dashboard(getattr(self, "config", None))
+        except Exception:
+            url_env = os.getenv("DASHBOARD_URL", "").strip()
+            return url_env or "http://localhost:8000/dashboard"
+
     def generar_menu_principal(self):
 
         lineas = [
@@ -8829,6 +8860,18 @@ class TelegramManager:
 
         # OPCIÓN 7: DATOS EN TIEMPO REAL (VERIFICADO O EXPERIMENTAL)
 
+        if opcion in {"dashboard", "panel", "/dashboard"}:
+            url_dash = self._obtener_url_dashboard()
+            await self._responder_telegram(
+                update,
+                f"🌐 <b>Dashboard web de Mayrin</b>\n\n"
+                f"Abre este enlace desde tu navegador (en la misma red Wi-Fi o túnel configurado):\n"
+                f"{html.escape(url_dash)}\n\n"
+                "<i>Muestra telemetría en vivo, gráficas de voltaje/magnitud, catálogo con fotos y eventos MQTT.</i>",
+                parse_mode=ParseMode.HTML
+            )
+            return
+
         if opcion == "7":
 
             if not self._hay_presencia_fisica_activa():
@@ -8919,6 +8962,7 @@ class TelegramManager:
                 f"{estado_texto}\n"
                 f"• <b>Magnitud:</b> {html.escape(magnitud)} (<code>{html.escape(unidad_sal)}</code>)"
                 f"{bloque_lectura_actual}\n"
+                f"🌐 <b>Dashboard en tiempo real:</b> {html.escape(self._obtener_url_dashboard())}\n\n"
                 "Te enviaré cada nueva lectura convertida automáticamente.\n"
                 "Escribe <b>parar</b> o <b>menú</b> para detener.",
                 parse_mode=ParseMode.HTML
