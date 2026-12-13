@@ -1,3 +1,4 @@
+import re
 import copy
 import json
 import logging
@@ -199,6 +200,187 @@ def registrar_rutas_dashboard(
                 return FileResponse(str(ruta))
         raise HTTPException(status_code=404, detail="Fotografía no encontrada.")
 
+    def _buscar_modelo_por_referencia(ref_nombre, sid_val=""):
+        import glob as _glob_m
+        ref_norm = re.sub(r"[^a-z0-9]+", "", str(ref_nombre or "").lower())
+        sid_norm = str(sid_val or "").strip()
+        cand_objs = []
+
+        if telegram_manager is not None:
+            if callable(getattr(telegram_manager, "_listar_sensores_registrados_disponibles", None)):
+                try:
+                    cand_objs.extend(telegram_manager._listar_sensores_registrados_disponibles() or [])
+                except Exception:
+                    pass
+            mm = getattr(telegram_manager, "memory_manager", None)
+            if mm is not None:
+                for fn_n in ("obtener_sensores_registrados", "listar_sensores", "obtener_todos_los_sensores"):
+                    fn = getattr(mm, fn_n, None)
+                    if callable(fn):
+                        try:
+                            res = fn()
+                            if isinstance(res, dict):
+                                cand_objs.extend(res.values())
+                            elif isinstance(res, list):
+                                cand_objs.extend(res)
+                        except Exception:
+                            pass
+
+        for it in cand_objs:
+            if not isinstance(it, dict):
+                continue
+            mc = it.get("modelo_conversion")
+            if not (isinstance(mc, dict) and mc):
+                continue
+            it_sid = str(it.get("sensor_id") or "").strip()
+            it_ref = re.sub(r"[^a-z0-9]+", "", str(it.get("referencia") or "").lower())
+            if (sid_norm and it_sid == sid_norm) or (ref_norm and it_ref == ref_norm):
+                return copy.deepcopy(mc)
+
+        base_dir_m = os.path.dirname(os.path.abspath(__file__))
+        rutas_m = [os.path.join(base_dir_m, "fichas_sensores.json")] + _glob_m.glob(
+            os.path.join(base_dir_m, "datasheets", "perfiles", "*.json")
+        )
+        for ruta_f in rutas_m:
+            if not os.path.exists(ruta_f):
+                continue
+            try:
+                data_f = json.load(open(ruta_f, "r", encoding="utf-8"))
+                if isinstance(data_f, dict):
+                    if isinstance(data_f.get("modelo_conversion"), dict) and data_f["modelo_conversion"]:
+                        f_ref = re.sub(r"[^a-z0-9]+", "", str(data_f.get("referencia") or "").lower())
+                        if ref_norm and f_ref == ref_norm:
+                            return copy.deepcopy(data_f["modelo_conversion"])
+                    for k_f, v_f in data_f.items():
+                        if isinstance(v_f, dict) and isinstance(v_f.get("modelo_conversion"), dict) and v_f["modelo_conversion"]:
+                            k_norm = re.sub(r"[^a-z0-9]+", "", str(k_f).lower())
+                            v_ref = re.sub(r"[^a-z0-9]+", "", str(v_f.get("referencia") or "").lower())
+                            if (sid_norm and str(k_f).strip() == sid_norm) or (ref_norm and (k_norm == ref_norm or v_ref == ref_norm)):
+                                return copy.deepcopy(v_f["modelo_conversion"])
+            except Exception:
+                pass
+        return None
+
+    def _safe_float_dash(val, default=None):
+        if val is None or isinstance(val, bool):
+            return default
+        if isinstance(val, (int, float)):
+            fv = float(val)
+            return fv if (fv == fv and abs(fv) != float("inf")) else default
+        txt = str(val).strip().replace(",", ".")
+        if not txt:
+            return default
+        m_num = re.search(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?", txt)
+        if not m_num:
+            return default
+        try:
+            fv = float(m_num.group(0))
+            return fv if (fv == fv and abs(fv) != float("inf")) else default
+        except Exception:
+            return default
+
+    def _clasificar_y_convertir_universal(sensor_dict, raw_v, raw_u, v_volt):
+        import math as _m_sh
+        try:
+            ref_s = str(sensor_dict.get("referencia") or "").strip()
+            sid_s = str(sensor_dict.get("sensor_id") or "").strip()
+            mag_s = str(sensor_dict.get("magnitud") or "").strip()
+            uni_s = str(sensor_dict.get("unidad_salida") or "").strip()
+            mc = sensor_dict.get("modelo_conversion")
+            if not (isinstance(mc, dict) and mc) and not sensor_dict.get("_mc_buscado"):
+                sensor_dict["_mc_buscado"] = True
+                mc_found = _buscar_modelo_por_referencia(ref_s, sid_s)
+                if mc_found:
+                    mc = mc_found
+                    sensor_dict["modelo_conversion"] = mc
+                    if not uni_s and mc.get("unidad_salida"):
+                        uni_s = str(mc["unidad_salida"]).strip()
+                        sensor_dict["unidad_salida"] = uni_s
+                    if (not mag_s or mag_s in ("Magnitud física", "Voltaje")) and mc.get("magnitud"):
+                        mag_s = str(mc["magnitud"]).strip()
+                        sensor_dict["magnitud"] = mag_s
+
+            tf = str((mc or {}).get("tipo_funcion") or (mc or {}).get("tipo") or "").strip().lower()
+            es_bin = (
+                tf in ("umbral_binario", "binario", "digital", "comparador")
+                or uni_s.lower() in ("estado", "binario", "logico", "lógico")
+                or any(k in mag_s.lower() for k in ("obstáculo", "obstaculo", "detección", "deteccion", "presencia", "binari", "digital"))
+                or any(k in ref_s.lower() for k in ("fc-51", "fc51", "hc-sr501", "ky-033", "ky-003", "sw-420"))
+            )
+            es_temp = (
+                tf == "steinhart_hart"
+                or "temp" in mag_s.lower()
+                or any(k in ref_s.lower() for k in ("ky-028", "ky028", "ky-013", "ky013", "ntc", "termistor"))
+            )
+
+            if es_bin and not tf:
+                tf = "umbral_binario"
+            elif es_temp and not tf:
+                tf = "steinhart_hart"
+
+            v_num = _safe_float_dash(v_volt, None)
+            c_num, c_txt, c_ok = None, "", False
+
+            # Ruta rápida directa para sensores binarios (0 = sin obstáculo, 1 = obstáculo)
+            if es_bin and v_num is not None:
+                params = (mc or {}).get("parametros") if isinstance((mc or {}).get("parametros"), dict) else (mc or {})
+                umbral = _safe_float_dash(params.get("umbral"), 1.465)
+                ab_raw = params.get("activo_bajo", True)
+                activo_bajo = ab_raw if isinstance(ab_raw, bool) else (str(ab_raw).strip().lower() not in ("false", "0", "no"))
+                est_act = str(params.get("estado_activo") or "Obstáculo detectado")
+                est_ina = str(params.get("estado_inactivo") or "Sin obstáculo")
+                activo = (v_num <= umbral) if activo_bajo else (v_num >= umbral)
+                c_num = 1.0 if activo else 0.0
+                c_txt = f"{int(c_num)} ({est_act if activo else est_ina})"
+                c_ok = True
+            # Ruta rápida directa Steinhart-Hart para termistores NTC (KY-028 / KY-013)
+            elif es_temp and v_num is not None and 0.05 < v_num < 3.25:
+                mc_h = mc or {}
+                coefs = mc_h.get("coeficientes") if isinstance(mc_h.get("coeficientes"), dict) else (
+                    mc_h.get("parametros") if isinstance(mc_h.get("parametros"), dict) else mc_h
+                )
+                r_fija = _safe_float_dash(mc_h.get("R_fija") or mc_h.get("r_fija") or coefs.get("R_fija"), 9077.0)
+                vcc = _safe_float_dash(mc_h.get("vcc") or coefs.get("vcc"), 3.3)
+                a_c = _safe_float_dash(coefs.get("A") or coefs.get("a"), 0.001129148)
+                b_c = _safe_float_dash(coefs.get("B") or coefs.get("b"), 0.000234125)
+                c_c = _safe_float_dash(coefs.get("C") or coefs.get("c"), 0.0000000876741)
+                if vcc > v_num and r_fija > 0:
+                    r_ntc = r_fija * ((vcc / v_num) - 1.0)
+                    if r_ntc > 0:
+                        ln_r = _m_sh.log(r_ntc)
+                        inv_t = a_c + b_c * ln_r + c_c * (ln_r ** 3)
+                        if inv_t > 0:
+                            t_c = round((1.0 / inv_t) - 273.15, 4)
+                            c_num = t_c
+                            c_txt = f"{t_c:.2f} °C"
+                            c_ok = True
+
+            # Resto de modelos (lineal, polinómica, por tramos, etc.)
+            if not c_ok or c_num is None:
+                try:
+                    c_num, c_txt, c_ok = _obtener_modelo_y_conversion(sensor_dict, raw_v, raw_u)
+                except Exception:
+                    c_num, c_txt, c_ok = None, "", False
+                if (not c_ok or c_num is None) and v_num is not None:
+                    try:
+                        c_num, c_txt, c_ok = _obtener_modelo_y_conversion(sensor_dict, v_num, "V")
+                    except Exception:
+                        c_num, c_txt, c_ok = None, "", False
+                if c_num is not None:
+                    c_num = _safe_float_dash(c_num, None)
+                    if c_num is None:
+                        c_ok = False
+
+            if es_bin and not uni_s:
+                uni_s = "estado"
+            elif es_temp and (not uni_s or uni_s == "V"):
+                uni_s = "°C"
+
+            return c_num, c_txt, c_ok, tf, es_bin, uni_s
+        except Exception:
+            logger.exception("Fallo controlado en _clasificar_y_convertir_universal")
+            return None, "", False, "", False, ""
+
     @app.get("/api/dashboard/sensor/{sensor_id}/historial")
     async def historial_sensor_dashboard(
         sensor_id: str,
@@ -235,7 +417,7 @@ def registrar_rutas_dashboard(
             except Exception:
                 return None
 
-        sensor_obj = {}
+        sensor_obj = {"sensor_id": sid}
         if telegram_manager is not None:
             try:
                 lock_tm = getattr(telegram_manager, "lock", None)
@@ -245,53 +427,56 @@ def registrar_rutas_dashboard(
                 else:
                     sa_tm = copy.deepcopy(getattr(telegram_manager, "sensor_activo", {}) or {})
                 if str(sa_tm.get("sensor_id") or "").strip() == sid:
-                    sensor_obj = dict(sa_tm)
+                    sensor_obj.update(sa_tm)
             except Exception:
                 pass
+
             if callable(getattr(telegram_manager, "_listar_sensores_registrados_disponibles", None)):
                 try:
                     for it in (telegram_manager._listar_sensores_registrados_disponibles() or []):
                         if isinstance(it, dict) and str(it.get("sensor_id") or "").strip() == sid:
-                            if not sensor_obj:
-                                sensor_obj = copy.deepcopy(it)
-                            else:
-                                for k_m in ("modelo_conversion", "referencia", "magnitud", "unidad_salida"):
-                                    if not sensor_obj.get(k_m) and it.get(k_m):
-                                        sensor_obj[k_m] = copy.deepcopy(it.get(k_m))
+                            for k_m, v_m in it.items():
+                                if sensor_obj.get(k_m) in (None, "", {}, []) and v_m not in (None, "", {}, []):
+                                    sensor_obj[k_m] = copy.deepcopy(v_m)
                             break
                 except Exception:
                     pass
-            if not sensor_obj.get("modelo_conversion"):
-                try:
-                    mm = getattr(telegram_manager, "memory_manager", None)
-                    if mm is not None and callable(getattr(mm, "obtener_ficha_tecnica_sensor", None)):
+
+            mm = getattr(telegram_manager, "memory_manager", None)
+            if mm is not None:
+                if callable(getattr(mm, "obtener_ficha_tecnica_sensor", None)):
+                    try:
                         ft = mm.obtener_ficha_tecnica_sensor(sid)
-                        if isinstance(ft, dict) and ft.get("modelo_conversion"):
-                            sensor_obj["modelo_conversion"] = copy.deepcopy(ft["modelo_conversion"])
-                            if not sensor_obj.get("magnitud") and ft.get("magnitud"):
-                                sensor_obj["magnitud"] = ft.get("magnitud")
-                            if not sensor_obj.get("unidad_salida") and ft.get("unidad_salida"):
-                                sensor_obj["unidad_salida"] = ft.get("unidad_salida")
-                except Exception:
-                    pass
-            if not sensor_obj.get("modelo_conversion") and identificador_sensores is not None:
-                try:
-                    for attr_c in ("perfiles", "sensores_conocidos", "catalogo_sensores"):
-                        cat = getattr(identificador_sensores, attr_c, None)
-                        if isinstance(cat, dict):
-                            ref_low = str(sensor_obj.get("referencia") or sid).strip().lower()
-                            for k_c, v_c in cat.items():
-                                if isinstance(v_c, dict):
-                                    v_ref = str(v_c.get("referencia") or k_c).strip().lower()
-                                    if (str(v_c.get("sensor_id") or "").strip() == sid or (ref_low and ref_low == v_ref)) and v_c.get("modelo_conversion"):
-                                        sensor_obj["modelo_conversion"] = copy.deepcopy(v_c["modelo_conversion"])
-                                        if not sensor_obj.get("unidad_salida") and v_c.get("unidad_salida"):
-                                            sensor_obj["unidad_salida"] = v_c.get("unidad_salida")
-                                        break
-                except Exception:
-                    pass
+                        if isinstance(ft, dict):
+                            for k_m, v_m in ft.items():
+                                if sensor_obj.get(k_m) in (None, "", {}, []) and v_m not in (None, "", {}, []):
+                                    sensor_obj[k_m] = copy.deepcopy(v_m)
+                    except Exception:
+                        pass
+                for fn_mm in ("obtener_sensores_registrados", "listar_sensores", "obtener_todos_los_sensores"):
+                    fn = getattr(mm, fn_mm, None)
+                    if callable(fn):
+                        try:
+                            res_mm = fn()
+                            items_mm = res_mm.values() if isinstance(res_mm, dict) else (res_mm if isinstance(res_mm, list) else [])
+                            for it in items_mm:
+                                if isinstance(it, dict) and str(it.get("sensor_id") or "").strip() == sid:
+                                    for k_m, v_m in it.items():
+                                        if sensor_obj.get(k_m) in (None, "", {}, []) and v_m not in (None, "", {}, []):
+                                            sensor_obj[k_m] = copy.deepcopy(v_m)
+                        except Exception:
+                            pass
+
+        if sensor_manager is not None:
+            for attr_sm in ("sensores", "sensores_registrados", "catalogo"):
+                cat_sm = getattr(sensor_manager, attr_sm, None)
+                if isinstance(cat_sm, dict) and sid in cat_sm and isinstance(cat_sm[sid], dict):
+                    for k_s, v_s in cat_sm[sid].items():
+                        if sensor_obj.get(k_s) in (None, "", {}, []) and v_s not in (None, "", {}, []):
+                            sensor_obj[k_s] = copy.deepcopy(v_s)
 
         referencia_h = str(sensor_obj.get("referencia") or sid or "Sensor").strip()
+        sensor_obj["referencia"] = referencia_h
         magnitud_h = str(sensor_obj.get("magnitud") or "Magnitud física").strip()
         unidad_h = str(sensor_obj.get("unidad_salida") or "").strip()
 
@@ -375,6 +560,8 @@ def registrar_rutas_dashboard(
         sesion_actual = None
         dt_ant = None
         conv_disponible = False
+        es_binario_hist = False
+        tipo_funcion_hist = ""
 
         for dt_i, f_str, raw_v, raw_u, v_v, v_mv, pre_cnum, pre_ctxt in filtrados:
             if sesion_actual is None or (dt_ant and (dt_i - dt_ant).total_seconds() > gap_seg):
@@ -392,10 +579,20 @@ def registrar_rutas_dashboard(
                 }
                 sesiones.append(sesion_actual)
 
-            if pre_cnum is not None or pre_ctxt:
-                c_num, c_txt, c_ok = pre_cnum, pre_ctxt or "", pre_cnum is not None
-            else:
-                c_num, c_txt, c_ok = _obtener_modelo_y_conversion(sensor_obj, raw_v, raw_u)
+            c_num, c_txt, c_ok, tf_h, es_bin_h, uni_res_h = _clasificar_y_convertir_universal(
+                sensor_obj, raw_v, raw_u, v_v
+            )
+            if pre_cnum is not None and c_num is None:
+                c_num, c_txt, c_ok = pre_cnum, pre_ctxt or "", True
+            if es_bin_h:
+                es_binario_hist = True
+            if tf_h and not tipo_funcion_hist:
+                tipo_funcion_hist = tf_h
+            if uni_res_h and (not unidad_h or unidad_h == "V"):
+                unidad_h = uni_res_h
+            if sensor_obj.get("magnitud") and (not magnitud_h or magnitud_h == "Magnitud física"):
+                magnitud_h = str(sensor_obj["magnitud"]).strip()
+
             if c_ok and c_num is not None:
                 conv_disponible = True
 
@@ -440,6 +637,8 @@ def registrar_rutas_dashboard(
             "magnitud": magnitud_h,
             "unidad_salida": unidad_h,
             "conversion_disponible": conv_disponible,
+            "tipo_funcion": tipo_funcion_hist,
+            "es_binario": es_binario_hist,
             "total_puntos": len(puntos_salida),
             "recortado": recortado,
             "sesiones": list(reversed(sesiones)),
@@ -1067,8 +1266,14 @@ def registrar_rutas_dashboard(
             if not activo_conv.get("magnitud") and info_activa_pre.get("magnitud"):
                 activo_conv["magnitud"] = info_activa_pre["magnitud"]
 
+        tipo_func_vivo = ""
+        es_binario_vivo = False
         if presencia_real and confirmado_en_sesion:
-            conv_num, conv_texto, conv_ok = _obtener_modelo_y_conversion(activo_conv, raw_val, raw_uni)
+            conv_num, conv_texto, conv_ok, tipo_func_vivo, es_binario_vivo, uni_vivo_res = _clasificar_y_convertir_universal(
+                activo_conv, raw_val, raw_uni, voltaje_v
+            )
+            if uni_vivo_res and not activo_conv.get("unidad_salida"):
+                activo_conv["unidad_salida"] = uni_vivo_res
         else:
             conv_num, conv_texto, conv_ok = (None, "", False)
 
@@ -1502,7 +1707,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     main { max-width: 1320px; margin: 0 auto; padding: 20px; display: grid; gap: 18px; }
     .grid-top { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
     .grid-mid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
-    .grid-bot { display: grid; grid-template-columns: 1.5fr 1fr; gap: 16px; }
+    .grid-bot { align-items: start;  display: grid; grid-template-columns: 1.5fr 1fr; gap: 16px; }
     @media (max-width: 960px) { .grid-mid, .grid-bot { grid-template-columns: 1fr; } }
     .card {
       background: rgba(17, 24, 39, 0.92);
@@ -2036,8 +2241,35 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       color: #e0f2fe;
     }
     /* MAYRIN_LAB_CSS_END */
-  </style>
-</head>
+  
+    .zoom-bar { display:inline-flex; align-items:center; gap:5px; flex-wrap:wrap; margin-left:8px; }
+    .zoom-btn { background:rgba(148,163,184,0.14); color:#e2e8f0; border:1px solid rgba(148,163,184,0.28); border-radius:7px; padding:3px 9px; font-size:0.78rem; font-weight:600; cursor:pointer; transition:all .15s; }
+    .zoom-btn:hover { background:rgba(56,189,248,0.22); border-color:#38bdf8; color:#fff; }
+    .zoom-btn.active { background:#0284c7; border-color:#38bdf8; color:#fff; }
+    .hist-collapsible { margin-bottom:18px; padding:0; overflow:hidden; }
+    .hist-collapsible > summary { list-style:none; cursor:pointer; padding:14px 18px; display:flex; align-items:center; justify-content:space-between; gap:12px; user-select:none; }
+    .hist-collapsible > summary::-webkit-details-marker { display:none; }
+    .hist-collapsible > summary:hover { background:rgba(56,189,248,0.06); }
+    .hist-chev { transition:transform .2s ease; display:inline-block; font-size:0.85rem; color:#94a3b8; }
+    .hist-collapsible[open] .hist-chev { transform:rotate(180deg); color:#38bdf8; }
+    .hist-body { padding:0 18px 18px 18px; border-top:1px solid rgba(148,163,184,0.15); }
+    .hist-toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin:14px 0 10px 0; }
+    .hist-filters { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:10px; font-size:0.82rem; color:#cbd5e1; }
+    .hist-filters select, .hist-filters input[type="datetime-local"] { background:#0f172a; color:#e2e8f0; border:1px solid rgba(148,163,184,0.3); border-radius:7px; padding:4px 8px; font-size:0.8rem; }
+    .hist-summary-txt { font-size:0.82rem; color:#94a3b8; margin-bottom:10px; }
+    .hist-chart-wrap { position:relative; height:290px; width:100%; }
+    .hist-empty { position:absolute; inset:0; display:none; align-items:center; justify-content:center; text-align:center; padding:18px; color:#94a3b8; background:rgba(15,23,42,0.72); border-radius:10px; font-size:0.88rem; }
+    .hist-empty.show { display:flex; }
+    .mayrin-toast-container { position:fixed; right:18px; bottom:20px; z-index:9999; display:flex; flex-direction:column; gap:10px; max-width:340px; pointer-events:none; }
+    .mayrin-toast { pointer-events:auto; background:rgba(15,23,42,0.96); border:1px solid rgba(56,189,248,0.45); border-left:4px solid #38bdf8; color:#f8fafc; padding:11px 14px; border-radius:10px; box-shadow:0 10px 28px rgba(0,0,0,0.45); font-size:0.84rem; line-height:1.35; animation:toastSlideIn .22s ease-out; transition:opacity .25s ease, transform .25s ease; }
+    .mayrin-toast.warn { border-color:rgba(245,158,11,0.55); border-left-color:#f59e0b; }
+    .mayrin-toast.ok { border-color:rgba(34,197,94,0.55); border-left-color:#22c55e; }
+    .mayrin-toast.err { border-color:rgba(239,68,68,0.6); border-left-color:#ef4444; }
+    .mayrin-toast.hide { opacity:0; transform:translateX(18px); }
+    @keyframes toastSlideIn { from { opacity:0; transform:translateX(22px); } to { opacity:1; transform:translateX(0); } }
+    .umbral-modo-sel { background:#0f172a; color:#e2e8f0; border:1px solid rgba(148,163,184,0.32); border-radius:7px; padding:4px 8px; font-size:0.8rem; }
+</style>
+<style id="mayrinLabFoldCss">#secUmbralesExp>summary::-webkit-details-marker,#secDiagnosticoMayrin>summary::-webkit-details-marker{display:none;}#secUmbralesExp[open]>summary .lab-fold-chev,#secDiagnosticoMayrin[open]>summary .lab-fold-chev{transform:rotate(180deg);}</style></head>
 <body>
   <header>
     <div class="brand">
@@ -2177,15 +2409,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </details>
 
     <section class="grid-bot">
-      <div class="card">
-        <h2>Sensores guardados en memoria <span id="countCatalogo" class="badge info">0</span></h2>
+      <div class="card"><h2>Sensores guardados en memoria <span id="countCatalogo" class="badge info">0</span></h2>
         <div class="catalog" id="catalogoSensores">
           <div class="empty">Cargando catálogo...</div>
         </div>
       </div>
 
-      <div class="card">
-        <h2>Eventos recientes (MQTT / Hardware)</h2>
+      <div class="card"><h2>Eventos recientes (MQTT / Hardware)</h2>
         <div class="events-list" id="listaEventos">
           <div class="empty">Sin eventos recientes.</div>
         </div>
@@ -2573,11 +2803,41 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       return desconectado;
     }
 
+    function _esSensorBinario(obj) {
+      if (!obj) return false;
+      if (obj.es_binario === true) return true;
+      const tf = String(obj.tipo_funcion || obj.formula_tipo || '').toLowerCase();
+      const uni = String(obj.unidad_salida || '').toLowerCase().trim();
+      const mag = String(obj.magnitud || '').toLowerCase();
+      const ref = String(obj.referencia || '').toLowerCase();
+      if (tf.includes('binari') || tf.includes('umbral') || tf.includes('digital') || tf.includes('flanco')) return true;
+      if (uni === 'estado' || uni === 'binario' || uni === 'logico' || uni === 'lógico') return true;
+      if (mag.includes('obstáculo') || mag.includes('obstaculo') || mag.includes('detección') || mag.includes('deteccion') || mag.includes('presencia')) return true;
+      if (ref.includes('fc-51') || ref.includes('fc51') || ref.includes('hc-sr501') || ref.includes('ky-033') || ref.includes('ky-003') || ref.includes('sw-420')) return true;
+      return false;
+    }
+
+    function _actualizarTituloKpiPrincipal(esBin) {
+      document.querySelectorAll('.kpi-title, .kpi-label, .card h3, .card .label').forEach(el => {
+        const t = (el.textContent || '').trim().toUpperCase();
+        if (t === 'MAGNITUD FÍSICA' || t === 'ESTADO LÓGICO') {
+          el.textContent = esBin ? 'ESTADO LÓGICO' : 'MAGNITUD FÍSICA';
+        }
+      });
+    }
+
     function renderGrafica(sa) {
       if (!chartVivo) return;
       sa = sa || {};
       window._vivoUltimoSa = sa;
       const desconectado = _aplicarEstadoPestanasDesconexion(sa);
+      const esBin = !desconectado && _esSensorBinario(sa);
+
+      const btnMag = document.getElementById('btnSerieMag');
+      if (btnMag && !desconectado) {
+        btnMag.textContent = esBin ? 'Estado (0 / 1)' : 'Magnitud física';
+      }
+      _actualizarTituloKpiPrincipal(esBin);
 
       const histFull = sa.historial || [];
       let hist = histFull;
@@ -2596,18 +2856,45 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const tieneNumConv = !desconectado && hist.some(p => p.convertido_num !== null && p.convertido_num !== undefined);
       const usarMag = (!desconectado && modoSerie === 'magnitud' && tieneNumConv);
+      const modoFlancos = (usarMag && esBin);
 
       const labels = hist.map(p => fmtHora(p.fecha));
       const valores = hist.map(p => usarMag ? p.convertido_num : p.voltaje_v);
-      const etiqueta = usarMag
-        ? `${sa.magnitud || 'Magnitud'} (${sa.unidad_salida || ''})`
-        : 'Voltaje ADC GPIO32 (V)';
+      const etiqueta = modoFlancos
+        ? `${sa.magnitud || 'Estado lógico'} (0 / 1 · Flancos)`
+        : (usarMag ? `${sa.magnitud || 'Magnitud'} (${sa.unidad_salida || ''})` : 'Voltaje ADC GPIO32 (V)');
 
+      const ds = chartVivo.data.datasets[0];
       chartVivo.data.labels = labels;
-      chartVivo.data.datasets[0].label = etiqueta;
-      chartVivo.data.datasets[0].data = valores;
-      chartVivo.data.datasets[0].borderColor = desconectado ? '#f59e0b' : (usarMag ? '#38bdf8' : '#a78bfa');
-      chartVivo.data.datasets[0].backgroundColor = desconectado ? 'rgba(245,158,11,0.14)' : (usarMag ? 'rgba(56,189,248,0.14)' : 'rgba(167,139,250,0.14)');
+      ds.label = etiqueta;
+      ds.data = valores;
+
+      if (modoFlancos) {
+        ds.stepped = 'before';
+        ds.tension = 0;
+        ds.borderColor = '#10b981';
+        ds.backgroundColor = 'rgba(16,185,129,0.16)';
+        ds.pointRadius = valores.map((v, idx) => (idx > 0 && v !== valores[idx - 1]) ? 4.5 : 1.5);
+        chartVivo.options.scales.y.min = -0.15;
+        chartVivo.options.scales.y.max = 1.25;
+        chartVivo.options.scales.y.ticks.stepSize = 1;
+        chartVivo.options.scales.y.ticks.callback = function (v) {
+          if (v === 1) return '1 (Alto)';
+          if (v === 0) return '0 (Bajo)';
+          return '';
+        };
+      } else {
+        ds.stepped = false;
+        ds.tension = 0.25;
+        ds.pointRadius = 2.5;
+        ds.borderColor = desconectado ? '#f59e0b' : (usarMag ? '#38bdf8' : '#a78bfa');
+        ds.backgroundColor = desconectado ? 'rgba(245,158,11,0.14)' : (usarMag ? 'rgba(56,189,248,0.14)' : 'rgba(167,139,250,0.14)');
+        delete chartVivo.options.scales.y.min;
+        delete chartVivo.options.scales.y.max;
+        delete chartVivo.options.scales.y.ticks.stepSize;
+        chartVivo.options.scales.y.ticks.callback = function (v) { return v; };
+      }
+
       chartVivo.options.scales.y.title.text = etiqueta;
       chartVivo.options.scales.x.title.text = 'Hora (AM / PM)';
       chartVivo.update();
@@ -2629,7 +2916,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       }
 
       const validos = valores.filter(v => typeof v === 'number' && isFinite(v));
-      if (validos.length) {
+      if (validos.length && modoFlancos) {
+        const altos = validos.filter(v => v >= 0.5).length;
+        const bajos = validos.length - altos;
+        let flancos = 0;
+        for (let i = 1; i < validos.length; i++) {
+          if ((validos[i] >= 0.5) !== (validos[i - 1] >= 0.5)) flancos++;
+        }
+        const pctA = Math.round((altos / validos.length) * 100);
+        document.getElementById('kpiStats').textContent = `Alto: ${pctA}% · Bajo: ${100 - pctA}%`;
+        document.getElementById('kpiStatsSub').textContent = `Flancos: ${flancos} | 1: ${altos} · 0: ${bajos}`;
+      } else if (validos.length) {
         const min = Math.min(...validos);
         const max = Math.max(...validos);
         const avg = validos.reduce((a, b) => a + b, 0) / validos.length;
@@ -2815,7 +3112,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const hist = ultimoEstado.sensor_activo.historial || [];
       const filas = [['fecha', 'voltaje_V', 'voltaje_mV', 'convertido_num', 'convertido_texto']];
       hist.forEach(p => filas.push([p.fecha || '', p.voltaje_v ?? '', p.voltaje_mv ?? '', p.convertido_num ?? '', `"${String(p.convertido_texto || '').replace(/"/g, '""')}"`]));
-      const csv = filas.map(r => r.join(',')).join('\n');
+      const csv = filas.map(r => r.join(',')).join('\\n');
       const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
@@ -3579,34 +3876,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         + '.ia-box{background:#f8fafc;border-left:4px solid #6366f1;padding:10px 12px;white-space:pre-line;font-size:0.88rem;}'
         + '.no-print{margin-bottom:14px;} .btn-print{background:#0284c7;color:#fff;border:none;padding:8px 14px;border-radius:8px;cursor:pointer;font-weight:600;}'
         + '@media print{.no-print{display:none;}}'
-        + '
-    .zoom-bar { display:inline-flex; align-items:center; gap:5px; flex-wrap:wrap; margin-left:8px; }
-    .zoom-btn { background:rgba(148,163,184,0.14); color:#e2e8f0; border:1px solid rgba(148,163,184,0.28); border-radius:7px; padding:3px 9px; font-size:0.78rem; font-weight:600; cursor:pointer; transition:all .15s; }
-    .zoom-btn:hover { background:rgba(56,189,248,0.22); border-color:#38bdf8; color:#fff; }
-    .zoom-btn.active { background:#0284c7; border-color:#38bdf8; color:#fff; }
-    .hist-collapsible { margin-bottom:18px; padding:0; overflow:hidden; }
-    .hist-collapsible > summary { list-style:none; cursor:pointer; padding:14px 18px; display:flex; align-items:center; justify-content:space-between; gap:12px; user-select:none; }
-    .hist-collapsible > summary::-webkit-details-marker { display:none; }
-    .hist-collapsible > summary:hover { background:rgba(56,189,248,0.06); }
-    .hist-chev { transition:transform .2s ease; display:inline-block; font-size:0.85rem; color:#94a3b8; }
-    .hist-collapsible[open] .hist-chev { transform:rotate(180deg); color:#38bdf8; }
-    .hist-body { padding:0 18px 18px 18px; border-top:1px solid rgba(148,163,184,0.15); }
-    .hist-toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin:14px 0 10px 0; }
-    .hist-filters { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:10px; font-size:0.82rem; color:#cbd5e1; }
-    .hist-filters select, .hist-filters input[type="datetime-local"] { background:#0f172a; color:#e2e8f0; border:1px solid rgba(148,163,184,0.3); border-radius:7px; padding:4px 8px; font-size:0.8rem; }
-    .hist-summary-txt { font-size:0.82rem; color:#94a3b8; margin-bottom:10px; }
-    .hist-chart-wrap { position:relative; height:290px; width:100%; }
-    .hist-empty { position:absolute; inset:0; display:none; align-items:center; justify-content:center; text-align:center; padding:18px; color:#94a3b8; background:rgba(15,23,42,0.72); border-radius:10px; font-size:0.88rem; }
-    .hist-empty.show { display:flex; }
-    .mayrin-toast-container { position:fixed; right:18px; bottom:20px; z-index:9999; display:flex; flex-direction:column; gap:10px; max-width:340px; pointer-events:none; }
-    .mayrin-toast { pointer-events:auto; background:rgba(15,23,42,0.96); border:1px solid rgba(56,189,248,0.45); border-left:4px solid #38bdf8; color:#f8fafc; padding:11px 14px; border-radius:10px; box-shadow:0 10px 28px rgba(0,0,0,0.45); font-size:0.84rem; line-height:1.35; animation:toastSlideIn .22s ease-out; transition:opacity .25s ease, transform .25s ease; }
-    .mayrin-toast.warn { border-color:rgba(245,158,11,0.55); border-left-color:#f59e0b; }
-    .mayrin-toast.ok { border-color:rgba(34,197,94,0.55); border-left-color:#22c55e; }
-    .mayrin-toast.err { border-color:rgba(239,68,68,0.6); border-left-color:#ef4444; }
-    .mayrin-toast.hide { opacity:0; transform:translateX(18px); }
-    @keyframes toastSlideIn { from { opacity:0; transform:translateX(22px); } to { opacity:1; transform:translateX(0); } }
-    .umbral-modo-sel { background:#0f172a; color:#e2e8f0; border:1px solid rgba(148,163,184,0.32); border-radius:7px; padding:4px 8px; font-size:0.8rem; }
-</style></head><body>'
+        + '</style></head><body>'
         + '<div class="no-print"><button class="btn-print" onclick="window.print()">Imprimir / Guardar como PDF</button></div>'
         + '<h1>Reporte de Instrumentación — Mayrin</h1>'
         + '<div class="meta"><strong>Sensor:</strong> ' + labEsc(res.sensor)
@@ -3967,7 +4237,46 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     exportarCSV = labExportarCSVEnriquecido;
     labConstruirUI();
-    /* MAYRIN_LAB_JS_END */
+    
+      (function() {
+        const row = document.getElementById('labToolsRowRoot');
+        if (!row || document.getElementById('secUmbralesExp')) return;
+        ['secUmbralesExp', 'secDiagnosticoMayrin'].forEach(function(detId, idx) {
+          const card = row.children[idx];
+          if (!card) return;
+          const det = document.createElement('details');
+          det.id = detId;
+          det.className = card.className;
+          det.style.alignSelf = 'start';
+          const sum = document.createElement('summary');
+          sum.style.cssText = 'list-style:none;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:10px;';
+          const head = card.firstElementChild;
+          if (head) {
+            head.style.marginBottom = '0';
+            head.style.flex = '1';
+            head.querySelectorAll('button, input, select').forEach(function(ctrl) {
+              ctrl.addEventListener('click', function(ev) {
+                ev.stopPropagation();
+                det.open = true;
+              });
+            });
+            sum.appendChild(head);
+          }
+          const chev = document.createElement('span');
+          chev.className = 'lab-fold-chev';
+          chev.style.cssText = 'color:#94a3b8;font-size:0.85rem;transition:transform 0.2s ease;';
+          chev.textContent = '▼';
+          sum.appendChild(chev);
+          const body = document.createElement('div');
+          body.style.paddingTop = '12px';
+          while (card.firstChild) body.appendChild(card.firstChild);
+          det.appendChild(sum);
+          det.appendChild(body);
+          row.replaceChild(det, card);
+        });
+      })();
+
+      /* MAYRIN_LAB_JS_END */
       initChart();
     actualizar();
     programarRefresco();
@@ -4399,6 +4708,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       const emptyEl = document.getElementById('histPasEmpty');
       const badgeZ = document.getElementById('badgeZoomHistPas');
       if (!chartHistPas) return;
+
+      const esBinHist = _esSensorBinario(histPasData);
+      const bMagLabel = document.getElementById('btnHistPasMag');
+      if (bMagLabel) {
+        bMagLabel.textContent = esBinHist ? 'Estado (0 / 1)' : 'Magnitud física';
+      }
+
       const total = histPasFiltrados.length;
       if (!total) {
         chartHistPas.data.labels = [];
@@ -4415,20 +4731,47 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
       const tieneMag = slice.some(p => p.convertido_num !== null && p.convertido_num !== undefined);
       const usarMag = (histPasSerie === 'magnitud' && tieneMag);
+      const modoFlancosH = (usarMag && esBinHist);
       const multiDia = (slice.length > 1) && (
         new Date(slice[0].fecha).toDateString() !== new Date(slice[slice.length - 1].fecha).toDateString()
       );
       const labels = slice.map(p => multiDia ? _fmtFechaHoraCol(p.fecha) : fmtHora(p.fecha));
       const vals = slice.map(p => usarMag ? p.convertido_num : p.voltaje_v);
-      const magNom = (histPasData && histPasData.magnitud) || 'Magnitud física';
+      const magNom = (histPasData && histPasData.magnitud) || (esBinHist ? 'Estado lógico' : 'Magnitud física');
       const uniNom = (histPasData && histPasData.unidad_salida) || '';
-      const etiq = usarMag ? `${magNom} (${uniNom})` : 'Voltaje ADC (V)';
+      const etiq = modoFlancosH ? `${magNom} (0 / 1 · Flancos)` : (usarMag ? `${magNom} (${uniNom})` : 'Voltaje ADC (V)');
 
+      const dsH = chartHistPas.data.datasets[0];
       chartHistPas.data.labels = labels;
-      chartHistPas.data.datasets[0].label = etiq;
-      chartHistPas.data.datasets[0].data = vals;
-      chartHistPas.data.datasets[0].borderColor = usarMag ? '#22d3ee' : '#a78bfa';
-      chartHistPas.data.datasets[0].backgroundColor = usarMag ? 'rgba(34,211,238,0.14)' : 'rgba(167,139,250,0.14)';
+      dsH.label = etiq;
+      dsH.data = vals;
+
+      if (modoFlancosH) {
+        dsH.stepped = 'before';
+        dsH.tension = 0;
+        dsH.borderColor = '#10b981';
+        dsH.backgroundColor = 'rgba(16,185,129,0.16)';
+        dsH.pointRadius = vals.map((v, idx) => (idx > 0 && v !== vals[idx - 1]) ? 4.5 : 1.5);
+        chartHistPas.options.scales.y.min = -0.15;
+        chartHistPas.options.scales.y.max = 1.25;
+        chartHistPas.options.scales.y.ticks.stepSize = 1;
+        chartHistPas.options.scales.y.ticks.callback = function (v) {
+          if (v === 1) return '1 (Alto)';
+          if (v === 0) return '0 (Bajo)';
+          return '';
+        };
+      } else {
+        dsH.stepped = false;
+        dsH.tension = 0.2;
+        dsH.pointRadius = 2;
+        dsH.borderColor = usarMag ? '#22d3ee' : '#a78bfa';
+        dsH.backgroundColor = usarMag ? 'rgba(34,211,238,0.14)' : 'rgba(167,139,250,0.14)';
+        delete chartHistPas.options.scales.y.min;
+        delete chartHistPas.options.scales.y.max;
+        delete chartHistPas.options.scales.y.ticks.stepSize;
+        chartHistPas.options.scales.y.ticks.callback = function (v) { return v; };
+      }
+
       chartHistPas.options.scales.y.title.text = etiq;
       chartHistPas.options.scales.x.title.text = multiDia ? 'Fecha y Hora (AM / PM)' : 'Hora (AM / PM)';
       chartHistPas.update();
@@ -4491,6 +4834,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           }
           sesSel.innerHTML = opts;
         }
+        const bMagH = document.getElementById('btnHistPasMag');
+        const bVoltH = document.getElementById('btnHistPasVolt');
+        if (bMagH) {
+          const disp = !!d.conversion_disponible;
+          bMagH.disabled = !disp;
+          bMagH.style.opacity = disp ? '1' : '0.45';
+          bMagH.title = disp ? ('Ver ' + (d.magnitud || 'Magnitud física')) : 'Este sensor no tiene curva de conversión configurada';
+          if (!disp && histPasSerie === 'magnitud') {
+            histPasSerie = 'voltaje';
+            bMagH.classList.remove('active');
+            if (bVoltH) bVoltH.classList.add('active');
+          } else if (disp) {
+            histPasSerie = 'magnitud';
+            bMagH.classList.add('active');
+            if (bVoltH) bVoltH.classList.remove('active');
+          }
+        }
+        if (d && d.conversion_disponible) { histPasSerie = 'magnitud'; const bM = document.getElementById('btnHistPasMag'); const bV = document.getElementById('btnHistPasVolt'); if (bM) bM.classList.add('active'); if (bV) bV.classList.remove('active'); }
         window.histPasAplicarSesion();
       } catch (err) {
         if (resEl) resEl.textContent = 'Error consultando el historial del sensor.';
@@ -4572,7 +4933,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           `"${String(p.convertido_texto || '').replace(/"/g, '""')}"`
         ].join(','));
       }
-      const blob = new Blob([rows.join('\\n')], { type: 'text/csv;charset=utf-8;' });
+      const blob = new Blob([rows.join(String.fromCharCode(10))], { type: 'text/csv;charset=utf-8;' });
       const a = document.createElement('a');
       const sid = (histPasData && histPasData.sensor_id) || 'sensor';
       a.href = URL.createObjectURL(blob);
