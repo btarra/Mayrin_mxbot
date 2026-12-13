@@ -3,478 +3,305 @@ import json
 import logging
 import math
 import os
-import re
 import socket
-import tempfile
 import threading
 from collections import deque
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-from fastapi import Query
+from fastapi import FastAPI, HTTPException
+from fastapi import Query as _DashQuery
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 logger = logging.getLogger("Mayrin.DashboardWeb")
 
-BASE_DIR = Path(__file__).resolve().parent
-ARCHIVO_ULTIMO_SENSOR = BASE_DIR / "dashboard_ultimo_sensor.json"
-EXTENSIONES_FOTO = {".jpg", ".jpeg", ".png", ".webp"}
-REF_DESCONECTADO_MV = 142.0
-TOL_TRANSITORIO_DESCONEXION_MV = 16.0
-
-NOMBRES_FORMULAS = {
-    "steinhart_hart": "Steinhart-Hart (steinhart_hart)",
-    "lineal": "Lineal (lineal)",
-    "polinomica": "Polinómica (polinomica)",
-    "exponencial": "Exponencial (exponencial)",
-    "logaritmica": "Logarítmica (logaritmica)",
-    "por_tramos": "Por tramos (por_tramos)",
-    "tabla": "Tabla de interpolación (tabla)",
-    "umbral_binario": "Umbral binario (umbral_binario)",
-    "compuesta": "Compuesta (compuesta)",
-}
+_EXTENSIONES_IMG = {".jpg", ".jpeg", ".png", ".webp"}
 
 
-def _obtener_ip_local() -> str:
+def detectar_ip_local() -> str:
+    """Obtiene la IP LAN preferida de esta máquina para enlaces en red local."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("8.8.8.8", 80))
-            return s.getsockname()[0]
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
     except Exception:
-        return "127.0.0.1"
+        pass
+    try:
+        host = socket.gethostname()
+        ip = socket.gethostbyname(host)
+        if ip:
+            return ip
+    except Exception:
+        pass
+    return "127.0.0.1"
+
+
+def obtener_puerto_api(config=None) -> int:
+    if isinstance(config, dict):
+        for seccion in ("api", "admin_api", "server", "http"):
+            sub = config.get(seccion)
+            if isinstance(sub, dict) and sub.get("port"):
+                try:
+                    return int(sub["port"])
+                except (TypeError, ValueError):
+                    pass
+        if config.get("api_port"):
+            try:
+                return int(config["api_port"])
+            except (TypeError, ValueError):
+                pass
+    for env_key in ("API_PORT", "ADMIN_API_PORT", "PORT"):
+        val = os.getenv(env_key, "").strip()
+        if val.isdigit():
+            return int(val)
+    return 8000
 
 
 def obtener_url_dashboard(config=None) -> str:
-    url_env = str(os.getenv("DASHBOARD_URL") or "").strip()
+    url_env = os.getenv("DASHBOARD_URL", "").strip()
     if url_env:
-        return url_env.rstrip("/")
-    if isinstance(config, dict):
-        for seccion in ("dashboard", "api", "servidor", "admin_api"):
-            sub = config.get(seccion)
-            if isinstance(sub, dict) and sub.get("dashboard_url"):
-                return str(sub["dashboard_url"]).strip().rstrip("/")
-    puerto = 8000
-    if isinstance(config, dict):
-        api_cfg = config.get("api") or config.get("admin_api") or {}
-        if isinstance(api_cfg, dict) and api_cfg.get("puerto"):
-            try:
-                puerto = int(api_cfg["puerto"])
-            except Exception:
-                puerto = 8000
-    ip = _obtener_ip_local()
+        return url_env
+    puerto = obtener_puerto_api(config)
+    ip = detectar_ip_local()
     return f"http://{ip}:{puerto}/dashboard"
 
 
 def _a_float_seguro(valor):
-    if valor is None or isinstance(valor, bool):
-        return None
     try:
-        f = float(valor)
-        return f if math.isfinite(f) else None
-    except Exception:
+        num = float(valor)
+        return num if math.isfinite(num) else None
+    except (TypeError, ValueError):
         return None
 
 
-def _normalizar_clave(texto: str) -> str:
-    txt = str(texto or "").strip().lower()
-    txt = re.sub(r"[^a-z0-9]+", "_", txt)
-    return txt.strip("_")
-
-
-def _normalizar_voltaje(raw_val, raw_uni=""):
-    val = _a_float_seguro(raw_val)
+def _normalizar_voltaje(valor_raw, unidad_raw):
+    val = _a_float_seguro(valor_raw)
     if val is None:
         return None, None
-    uni = str(raw_uni or "").strip().lower()
-    if uni in {"mv", "milivolt", "milivolts", "milivoltio", "milivoltios"}:
-        v = val / 1000.0
-    elif uni in {"uv", "µv", "microvolt", "microvolts"}:
-        v = val / 1_000_000.0
-    elif uni in {"v", "volt", "volts", "voltio", "voltios"}:
-        v = val
-    else:
-        v = val / 1000.0 if abs(val) > 20.0 else val
-    return round(v, 4), round(v * 1000.0, 2)
+    u = str(unidad_raw or "").strip().lower()
+    if u in {"mv", "milivoltios", "milivolts"}:
+        return round(val / 1000.0, 4), round(val, 2)
+    if u in {"uv", "microvoltios"}:
+        return round(val / 1_000_000.0, 6), round(val / 1000.0, 3)
+    if u in {"v", "volt", "volts", "voltios"}:
+        return round(val, 4), round(val * 1000.0, 2)
+    # Heurística si falta la unidad
+    if val > 10.0:
+        return round(val / 1000.0, 4), round(val, 2)
+    return round(val, 4), round(val * 1000.0, 2)
 
 
-def _parsear_fecha_iso(texto: str):
-    if not texto:
-        return None
-    s = str(texto).strip()
-    if not s:
-        return None
-    if s.endswith("Z"):
-        s = s[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(s)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
-        return dt
-    except Exception:
-        return None
-
-
-def _es_lectura_en_referencia(lectura: dict, v_mv) -> bool:
-    if isinstance(lectura, dict):
-        meta = lectura.get("metadata") if isinstance(lectura.get("metadata"), dict) else {}
-        for fuente in (lectura, meta):
-            if fuente.get("en_referencia") is True:
-                return True
-            if str(fuente.get("clasificacion_electrica") or "").strip().lower() == "en_referencia":
-                return True
-            if fuente.get("presencia_fisica_detectada") is False:
-                return True
-            if fuente.get("senal_detectada") is False:
-                return True
-            ev = str(fuente.get("evento") or "").strip().lower()
-            if ev in {"canal_en_referencia", "sensor_desconectado", "sensor_canal_desconectado"}:
-                return True
-    return False
-
-
-def _guardar_json_seguro(ruta: Path, datos: dict):
-    temporal = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=ruta.parent,
-            prefix=f"{ruta.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            temporal = Path(fh.name)
-            json.dump(datos, fh, ensure_ascii=False, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(temporal, ruta)
-    except Exception:
-        logger.exception("No se pudo persistir %s", ruta.name)
-        if temporal and temporal.exists():
-            try:
-                temporal.unlink()
-            except OSError:
-                pass
-
-
-def _cargar_ultimo_sensor() -> dict:
-    if not ARCHIVO_ULTIMO_SENSOR.is_file():
-        return {}
-    try:
-        data = json.loads(ARCHIVO_ULTIMO_SENSOR.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _buscar_archivo_foto(nombre_o_ruta: str):
-    if not nombre_o_ruta:
-        return None
-    norm = str(nombre_o_ruta).strip().replace("\\", "/")
-    nombre = Path(norm).name
-    if Path(nombre).suffix.lower() not in EXTENSIONES_FOTO:
-        return None
+def _resolver_nombre_foto(ruta_raw) -> str:
+    if not ruta_raw:
+        return ""
+    nombre = Path(str(ruta_raw).replace("\\", "/")).name
+    if Path(nombre).suffix.lower() not in _EXTENSIONES_IMG:
+        return ""
+    base_dir = Path(__file__).resolve().parent
     candidatos = [
-        Path(norm),
-        BASE_DIR / norm,
-        BASE_DIR / "evidencias_sensores" / nombre,
-        BASE_DIR / "data" / "evidencias_sensores" / nombre,
+        Path(str(ruta_raw)),
+        base_dir / "evidencias_sensores" / nombre,
+        Path.cwd() / "evidencias_sensores" / nombre,
     ]
-    for cand in candidatos:
+    for p in candidatos:
         try:
-            if cand.is_file():
-                return cand
+            if p.is_file():
+                return nombre
         except OSError:
             continue
-    return None
+    return ""
 
 
 def _extraer_foto_item(item, telegram_manager=None) -> str:
     if telegram_manager is not None and callable(getattr(telegram_manager, "_resolver_ruta_foto_sensor", None)):
         try:
-            ruta = telegram_manager._resolver_ruta_foto_sensor(item)
-            if ruta and Path(ruta).is_file():
-                return Path(ruta).name
+            p = telegram_manager._resolver_ruta_foto_sensor(item)
+            if p is not None and Path(p).is_file():
+                return Path(p).name
         except Exception:
             pass
-
-    def _scan(obj, depth=0):
-        if depth > 5 or obj is None:
-            return ""
-        if isinstance(obj, str):
-            found = _buscar_archivo_foto(obj)
-            return found.name if found else ""
-        if isinstance(obj, list):
-            for el in obj:
-                res = _scan(el, depth + 1)
-                if res:
-                    return res
-            return ""
-        if isinstance(obj, dict):
-            for k in ("foto_referencia", "foto", "imagen", "archivo", "ruta", "path"):
-                if obj.get(k):
-                    res = _scan(obj.get(k), depth + 1)
-                    if res:
-                        return res
-            for k in ("ficha", "identificacion", "evidencias", "adjuntos", "archivos", "imagenes"):
-                if k in obj:
-                    res = _scan(obj.get(k), depth + 1)
-                    if res:
-                        return res
-        return ""
-
-    return _scan(item)
-
-
-def _sintetizar_ecuacion(modelo: dict) -> str:
-    if not isinstance(modelo, dict):
-        return ""
-    eq = str(modelo.get("ecuacion") or modelo.get("formula") or "").strip()
-    if eq:
-        return eq
-    tipo = str(modelo.get("tipo_funcion") or modelo.get("tipo") or "").strip().lower()
-    p = modelo.get("parametros") if isinstance(modelo.get("parametros"), dict) else {}
-    if tipo == "steinhart_hart":
-        return "T(°C) = 1 / (A + B·ln(R) + C·ln(R)³) − 273.15"
-    if tipo == "lineal":
-        m = p.get("m", p.get("pendiente", p.get("sensibilidad")))
-        b = p.get("b", p.get("intercepto", p.get("offset", 0)))
-        if m is not None:
-            return f"y = ({m})·x + ({b})"
-    if tipo == "umbral_binario":
-        u = p.get("umbral")
-        if u is not None:
-            return f"Estado binario respecto a umbral {u} {modelo.get('unidad_entrada', 'V')}"
+    for fuente in (item.get("ficha"), item.get("identificacion"), item):
+        if not isinstance(fuente, dict):
+            continue
+        nombre = _resolver_nombre_foto(fuente.get("foto_referencia"))
+        if nombre:
+            return nombre
+        ev = fuente.get("evidencias")
+        if isinstance(ev, dict):
+            for adj in (ev.get("adjuntos") or []):
+                if isinstance(adj, dict):
+                    nombre = _resolver_nombre_foto(adj.get("ruta"))
+                    if nombre:
+                        return nombre
     return ""
 
 
-def _etiqueta_tipo_formula(modelo: dict) -> str:
-    if not isinstance(modelo, dict):
-        return ""
-    raw = str(modelo.get("tipo_funcion") or modelo.get("tipo") or "").strip().lower()
-    if not raw or raw in {"temperatura", "presion", "humedad", "proximidad", "voltaje"}:
-        return ""
-    return NOMBRES_FORMULAS.get(raw, raw)
-
-
-def _resolver_info_sensor(sensor_id="", referencia="", activo=None, telegram_manager=None) -> dict:
-    """Resuelve ficha, referencia, magnitud, unidad y modelo de conversión haciendo salto sensor_id -> referencia -> clave."""
-    activo = activo if isinstance(activo, dict) else {}
-    sid = str(sensor_id or activo.get("sensor_id") or "").strip()
-    ref = str(referencia or activo.get("referencia") or "").strip()
-    magnitud = str(activo.get("magnitud") or "").strip()
-    unidad_salida = str(activo.get("unidad_salida") or "").strip()
-    pin = str(activo.get("canal_id") or activo.get("channel_id") or activo.get("pin") or "GPIO32").strip()
-    modelo = copy.deepcopy(activo.get("modelo_conversion")) if isinstance(activo.get("modelo_conversion"), dict) else None
-
-    fichas = {}
-    if telegram_manager is not None:
-        raw_f = getattr(telegram_manager, "fichas_sensores", None)
-        if isinstance(raw_f, dict):
-            fichas = raw_f
-
-    candidatas = []
-    if sid and sid in fichas and isinstance(fichas[sid], dict):
-        candidatas.append(fichas[sid])
-        if not ref:
-            ref = str(fichas[sid].get("referencia") or fichas[sid].get("nombre") or "").strip()
-
-    ref_norm = _normalizar_clave(ref)
-    if ref_norm:
-        for k, f in fichas.items():
-            if not isinstance(f, dict):
-                continue
-            k_norm = _normalizar_clave(k)
-            f_ref = _normalizar_clave(f.get("referencia") or f.get("nombre") or "")
-            f_sid = str(f.get("sensor_id") or "").strip()
-            if (sid and f_sid == sid) or k_norm == ref_norm or (f_ref and f_ref == ref_norm):
-                if f not in candidatas:
-                    candidatas.append(f)
-
-    if telegram_manager is not None and callable(getattr(telegram_manager, "_listar_sensores_registrados_disponibles", None)):
-        try:
-            for item in telegram_manager._listar_sensores_registrados_disponibles() or []:
-                if not isinstance(item, dict):
-                    continue
-                i_sid = str(item.get("sensor_id") or "").strip()
-                i_ref = str(item.get("referencia") or "").strip()
-                if (sid and i_sid == sid) or (ref_norm and _normalizar_clave(i_ref) == ref_norm):
-                    if not ref and i_ref:
-                        ref = i_ref
-                    if not magnitud and item.get("magnitud"):
-                        magnitud = str(item["magnitud"]).strip()
-                    for sub_k in ("ficha", "perfil_tecnico"):
-                        sub = item.get(sub_k)
-                        if isinstance(sub, dict) and sub not in candidatas:
-                            candidatas.append(sub)
-        except Exception:
-            pass
-
-    for cand in candidatas:
-        if not ref and cand.get("referencia"):
-            ref = str(cand["referencia"]).strip()
-        if not magnitud:
-            magnitud = str(cand.get("magnitud") or cand.get("tipo") or "").strip()
-        if not unidad_salida and cand.get("unidad_salida"):
-            unidad_salida = str(cand["unidad_salida"]).strip()
-        if modelo is None:
-            for mk in ("modelo_conversion", "modelo_conversion_experimental"):
-                mc = cand.get(mk)
-                if isinstance(mc, dict) and (mc.get("tipo_funcion") or mc.get("tipo")):
-                    modelo = copy.deepcopy(mc)
-                    break
-            if modelo is None and isinstance(cand.get("perfil_tecnico"), dict):
-                mc = cand["perfil_tecnico"].get("modelo_conversion")
-                if isinstance(mc, dict) and (mc.get("tipo_funcion") or mc.get("tipo")):
-                    modelo = copy.deepcopy(mc)
-
-    if isinstance(modelo, dict):
-        if not magnitud and modelo.get("magnitud"):
-            magnitud = str(modelo["magnitud"]).strip()
-        if not unidad_salida and modelo.get("unidad_salida"):
-            unidad_salida = str(modelo["unidad_salida"]).strip()
-
-    return {
-        "sensor_id": sid,
-        "referencia": ref,
-        "magnitud": magnitud,
-        "unidad_salida": unidad_salida,
-        "pin": pin or "GPIO32",
-        "modelo": modelo or {},
-        "formula_tipo": _etiqueta_tipo_formula(modelo or {}),
-        "ecuacion": _sintetizar_ecuacion(modelo or {}),
-    }
-
-
-def _convertir_con_modelo(raw_val, raw_uni, modelo, telegram_manager=None):
-    if raw_val is None or not isinstance(modelo, dict) or not (modelo.get("tipo_funcion") or modelo.get("tipo")):
-        return None, "", False
-    if telegram_manager is not None and callable(getattr(telegram_manager, "_convertir_lectura_fisica", None)):
-        try:
-            res = telegram_manager._convertir_lectura_fisica(raw_val, raw_uni or "V", modelo)
-            if isinstance(res, dict) and res.get("ok"):
-                val_sal = _a_float_seguro(res.get("valor_salida"))
-                uni_sal = str(res.get("unidad_salida") or modelo.get("unidad_salida") or "").strip()
-                if val_sal is not None:
-                    if callable(getattr(telegram_manager, "_formatear_valor_fisico", None)):
-                        txt = telegram_manager._formatear_valor_fisico(val_sal, uni_sal)
-                    else:
-                        txt = f"{val_sal:.3f} {uni_sal}".strip()
-                    return round(val_sal, 4), txt, True
-                txt_estado = str(res.get("texto_salida") or res.get("estado") or "").strip()
-                if txt_estado:
-                    return None, txt_estado, True
-        except Exception:
-            pass
-    return None, "", False
-
-
-def _detectar_senal_canal(estados_canales: dict):
-    """Inspecciona estados MQTT de canales para distinguir señal sin identificar vs canal en referencia."""
-    senal_activa = False
-    canal_en_ref = False
-    canal_nombre = "GPIO32"
-    voltaje_estado_mv = None
-    fecha_estado = ""
-
-    if not isinstance(estados_canales, dict):
-        return senal_activa, canal_en_ref, canal_nombre, voltaje_estado_mv, fecha_estado
-
-    mas_reciente = None
-    mas_reciente_dt = None
-    for k, est in estados_canales.items():
-        if not isinstance(est, dict):
-            continue
-        dt = _parsear_fecha_iso(
-            est.get("ultima_actualizacion") or est.get("fecha_recepcion") or est.get("timestamp") or ""
-        )
-        if mas_reciente is None or (dt and (mas_reciente_dt is None or dt >= mas_reciente_dt)):
-            mas_reciente = est
-            mas_reciente_dt = dt
-
-    if isinstance(mas_reciente, dict):
-        canal_nombre = str(mas_reciente.get("channel_id") or mas_reciente.get("canal_id") or "GPIO32")
-        fecha_estado = str(
-            mas_reciente.get("ultima_actualizacion")
-            or mas_reciente.get("fecha_recepcion")
-            or mas_reciente.get("timestamp")
-            or ""
-        )
-        voltaje_estado_mv = _a_float_seguro(mas_reciente.get("voltaje_mV"))
-        clasif = str(mas_reciente.get("clasificacion_electrica") or "").strip().lower()
-        ev = str(mas_reciente.get("evento") or "").strip().lower()
-        if (
-            mas_reciente.get("presencia_fisica_detectada") is True
-            or mas_reciente.get("senal_detectada") is True
-            or mas_reciente.get("presente") is True
-            or clasif == "fuera_de_referencia"
-            or ev in {"canal_fuera_de_referencia", "sensor_conectado", "canal_activo"}
-        ):
-            senal_activa = True
-        if (
-            mas_reciente.get("presencia_fisica_detectada") is False
-            or mas_reciente.get("senal_detectada") is False
-            or clasif == "en_referencia"
-            or ev in {"canal_en_referencia", "sensor_desconectado", "sensor_canal_desconectado"}
-        ):
-            canal_en_ref = True
-            if mas_reciente.get("presencia_fisica_detectada") is False or clasif == "en_referencia":
-                senal_activa = False
-
-    return senal_activa, canal_en_ref, canal_nombre, voltaje_estado_mv, fecha_estado
-
-
-def montar_dashboard(
-    app,
+def registrar_rutas_dashboard(
+    app: FastAPI,
     sensor_manager=None,
     telegram_manager=None,
     mqtt_manager=None,
+    identificador_sensores=None,
     config=None,
-    **kwargs,
 ):
+    """Monta el dashboard web y sus endpoints JSON directamente sobre la app FastAPI existente."""
+    if getattr(app.state, "_mayrin_dashboard_registrado", False):
+        return
+    app.state._mayrin_dashboard_registrado = True
+
+    buffer_vivo = deque(maxlen=180)
     buffer_lock = threading.Lock()
-    estado_vivo = {
-        "buffer": deque(maxlen=600),
-        "ultima_firma": "",
-        "sensor_id_trazo": "",
-        "grafica_congelada": False,
-        "meta_trazo": {},
-        "ultimo_sensor": _cargar_ultimo_sensor(),
-        "prev_presencia": False,
+    ultimo_punto_firma = {"firma": ""}
+
+    estado_sesion_dash = {
+        'prev_presencia': None,
+        'grafica_congelada': False,
+        'ts_inicio_sesion': 0.0,
+        'ultimo_sensor_id': '',
+        'ultimo_conectado_info': {},
+        'ts_arranque_dash': datetime.now(timezone.utc).timestamp(),
     }
 
+    def _obtener_modelo_y_conversion(activo, raw_val, raw_uni):
+        modelo = activo.get("modelo_conversion")
+        if raw_val is None or not isinstance(modelo, dict):
+            return None, "", False
+        if telegram_manager is None or not callable(getattr(telegram_manager, "_convertir_lectura_fisica", None)):
+            return None, "", False
+        try:
+            conv = telegram_manager._convertir_lectura_fisica(raw_val, raw_uni, modelo)
+            if not isinstance(conv, dict) or not conv.get("ok"):
+                return None, "", False
+            val_sal = conv.get("valor_salida")
+            uni_sal = conv.get("unidad_salida") or activo.get("unidad_salida") or ""
+            if callable(getattr(telegram_manager, "_formatear_valor_fisico", None)):
+                txt = telegram_manager._formatear_valor_fisico(val_sal, uni_sal)
+            else:
+                txt = f"{val_sal} {uni_sal}".strip()
+            return _a_float_seguro(val_sal), str(txt), True
+        except Exception:
+            return None, "", False
+
     @app.get("/dashboard", response_class=HTMLResponse, include_in_schema=False)
-    async def pagina_dashboard():
-        return HTMLResponse(content=DASHBOARD_HTML, headers={"Cache-Control": "no-store"})
+    async def vista_dashboard():
+        return HTMLResponse(content=DASHBOARD_HTML)
 
     @app.get("/api/dashboard/foto/{nombre}", include_in_schema=False)
-    async def obtener_foto_dashboard(nombre: str):
-        seguro = Path(nombre).name
-        ruta = _buscar_archivo_foto(seguro)
-        if ruta is None:
-            return JSONResponse({"error": "Foto no encontrada"}, status_code=404)
-        return FileResponse(str(ruta))
+    async def servir_foto_dashboard(nombre: str):
+        if Path(nombre).name != nombre or Path(nombre).suffix.lower() not in _EXTENSIONES_IMG:
+            raise HTTPException(status_code=400, detail="Nombre de archivo no válido.")
+        base_dir = Path(__file__).resolve().parent
+        for carpeta in (base_dir / "evidencias_sensores", Path.cwd() / "evidencias_sensores"):
+            ruta = carpeta / nombre
+            if ruta.is_file():
+                return FileResponse(str(ruta))
+        raise HTTPException(status_code=404, detail="Fotografía no encontrada.")
 
     @app.get("/api/dashboard/sensor/{sensor_id}/historial")
     async def historial_sensor_dashboard(
         sensor_id: str,
-        desde: str = Query(default=""),
-        hasta: str = Query(default=""),
-        rango: str = Query(default=""),
-        gap_seg: int = Query(default=45, ge=5, le=3600),
+        desde: str = _DashQuery(default=""),
+        hasta: str = _DashQuery(default=""),
+        rango: str = _DashQuery(default=""),
+        gap_seg: int = _DashQuery(default=45, ge=5, le=3600),
     ):
         sid = str(sensor_id or "").strip()
-        info = _resolver_info_sensor(sensor_id=sid, telegram_manager=telegram_manager)
-        modelo = info["modelo"]
-        raw_hist = []
 
+        def _parse_iso_hist(val):
+            if val is None:
+                return None
+            if isinstance(val, (int, float)):
+                fv = float(val)
+                if fv > 1e12:
+                    fv /= 1000.0
+                if fv < 1577836800:
+                    return None
+                try:
+                    return datetime.fromtimestamp(fv, tz=timezone.utc)
+                except Exception:
+                    return None
+            txt = str(val).strip()
+            if not txt:
+                return None
+            try:
+                dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone(timedelta(hours=-5)))
+                if dt.year < 2020:
+                    return None
+                return dt.astimezone(timezone.utc)
+            except Exception:
+                return None
+
+        sensor_obj = {}
+        if telegram_manager is not None:
+            try:
+                lock_tm = getattr(telegram_manager, "lock", None)
+                if lock_tm is not None:
+                    with lock_tm:
+                        sa_tm = copy.deepcopy(getattr(telegram_manager, "sensor_activo", {}) or {})
+                else:
+                    sa_tm = copy.deepcopy(getattr(telegram_manager, "sensor_activo", {}) or {})
+                if str(sa_tm.get("sensor_id") or "").strip() == sid:
+                    sensor_obj = dict(sa_tm)
+            except Exception:
+                pass
+            if callable(getattr(telegram_manager, "_listar_sensores_registrados_disponibles", None)):
+                try:
+                    for it in (telegram_manager._listar_sensores_registrados_disponibles() or []):
+                        if isinstance(it, dict) and str(it.get("sensor_id") or "").strip() == sid:
+                            if not sensor_obj:
+                                sensor_obj = copy.deepcopy(it)
+                            else:
+                                for k_m in ("modelo_conversion", "referencia", "magnitud", "unidad_salida"):
+                                    if not sensor_obj.get(k_m) and it.get(k_m):
+                                        sensor_obj[k_m] = copy.deepcopy(it.get(k_m))
+                            break
+                except Exception:
+                    pass
+            if not sensor_obj.get("modelo_conversion"):
+                try:
+                    mm = getattr(telegram_manager, "memory_manager", None)
+                    if mm is not None and callable(getattr(mm, "obtener_ficha_tecnica_sensor", None)):
+                        ft = mm.obtener_ficha_tecnica_sensor(sid)
+                        if isinstance(ft, dict) and ft.get("modelo_conversion"):
+                            sensor_obj["modelo_conversion"] = copy.deepcopy(ft["modelo_conversion"])
+                            if not sensor_obj.get("magnitud") and ft.get("magnitud"):
+                                sensor_obj["magnitud"] = ft.get("magnitud")
+                            if not sensor_obj.get("unidad_salida") and ft.get("unidad_salida"):
+                                sensor_obj["unidad_salida"] = ft.get("unidad_salida")
+                except Exception:
+                    pass
+            if not sensor_obj.get("modelo_conversion") and identificador_sensores is not None:
+                try:
+                    for attr_c in ("perfiles", "sensores_conocidos", "catalogo_sensores"):
+                        cat = getattr(identificador_sensores, attr_c, None)
+                        if isinstance(cat, dict):
+                            ref_low = str(sensor_obj.get("referencia") or sid).strip().lower()
+                            for k_c, v_c in cat.items():
+                                if isinstance(v_c, dict):
+                                    v_ref = str(v_c.get("referencia") or k_c).strip().lower()
+                                    if (str(v_c.get("sensor_id") or "").strip() == sid or (ref_low and ref_low == v_ref)) and v_c.get("modelo_conversion"):
+                                        sensor_obj["modelo_conversion"] = copy.deepcopy(v_c["modelo_conversion"])
+                                        if not sensor_obj.get("unidad_salida") and v_c.get("unidad_salida"):
+                                            sensor_obj["unidad_salida"] = v_c.get("unidad_salida")
+                                        break
+                except Exception:
+                    pass
+
+        referencia_h = str(sensor_obj.get("referencia") or sid or "Sensor").strip()
+        magnitud_h = str(sensor_obj.get("magnitud") or "Magnitud física").strip()
+        unidad_h = str(sensor_obj.get("unidad_salida") or "").strip()
+
+        raw_hist = []
         if sensor_manager is not None and callable(getattr(sensor_manager, "obtener_historial", None)):
             try:
                 raw_hist = sensor_manager.obtener_historial(sid) or []
             except Exception:
                 logger.exception("Error leyendo historial de %s", sid)
 
-        # Unir puntos en RAM si corresponden al mismo sensor
         puntos_brutos = []
         fechas_vistas = set()
         for h in raw_hist:
@@ -483,27 +310,32 @@ def montar_dashboard(
             v_v, v_mv = _normalizar_voltaje(h.get("valor"), h.get("unidad"))
             if v_v is None:
                 continue
-            if _es_lectura_en_referencia(h, v_mv):
+            f_str = ""
+            dt_obj = None
+            for k_f in ("fecha_recepcion", "fecha", "timestamp"):
+                cand_f = h.get(k_f)
+                dt_c = _parse_iso_hist(cand_f)
+                if dt_c is not None:
+                    dt_obj = dt_c
+                    f_str = str(cand_f)
+                    break
+            if dt_obj is None or f_str in fechas_vistas:
                 continue
-            fecha_str = str(h.get("fecha") or h.get("timestamp") or "").strip()
-            dt = _parsear_fecha_iso(fecha_str)
-            if dt is None:
-                continue
-            fechas_vistas.add(fecha_str)
-            puntos_brutos.append((dt, fecha_str, h.get("valor"), h.get("unidad") or "V", v_v, v_mv, None, None))
+            fechas_vistas.add(f_str)
+            puntos_brutos.append((dt_obj, f_str, h.get("valor"), h.get("unidad") or "V", v_v, v_mv, None, None))
 
         with buffer_lock:
-            if estado_vivo["sensor_id_trazo"] == sid:
-                for bp in estado_vivo["buffer"]:
+            if estado_sesion_dash.get("ultimo_sensor_id") == sid:
+                for bp in buffer_vivo:
                     f_bp = str(bp.get("fecha") or "").strip()
                     if not f_bp or f_bp in fechas_vistas:
                         continue
-                    dt = _parsear_fecha_iso(f_bp)
-                    if dt is None:
+                    dt_bp = _parse_iso_hist(f_bp)
+                    if dt_bp is None:
                         continue
                     fechas_vistas.add(f_bp)
                     puntos_brutos.append((
-                        dt,
+                        dt_bp,
                         f_bp,
                         bp.get("voltaje_v"),
                         "V",
@@ -515,63 +347,61 @@ def montar_dashboard(
 
         puntos_brutos.sort(key=lambda x: x[0])
 
-        # Calcular ventana de filtrado temporal
-        ahora_local = datetime.now().astimezone()
-        dt_desde = _parsear_fecha_iso(desde) if desde else None
-        dt_hasta = _parsear_fecha_iso(hasta) if hasta else None
-
+        tz_col = timezone(timedelta(hours=-5))
+        ahora_utc_h = datetime.now(timezone.utc)
+        dt_desde = _parse_iso_hist(desde) if desde else None
+        dt_hasta = _parse_iso_hist(hasta) if hasta else None
         rango_norm = str(rango or "").strip().lower()
         if not dt_desde and not dt_hasta and rango_norm:
             if rango_norm == "15m":
-                dt_desde = ahora_local - timedelta(minutes=15)
+                dt_desde = ahora_utc_h - timedelta(minutes=15)
             elif rango_norm == "1h":
-                dt_desde = ahora_local - timedelta(hours=1)
+                dt_desde = ahora_utc_h - timedelta(hours=1)
             elif rango_norm == "hoy":
-                dt_desde = ahora_local.replace(hour=0, minute=0, second=0, microsecond=0)
+                ini_col = ahora_utc_h.astimezone(tz_col).replace(hour=0, minute=0, second=0, microsecond=0)
+                dt_desde = ini_col.astimezone(timezone.utc)
 
         filtrados = []
         for item in puntos_brutos:
-            dt = item[0]
-            if dt_desde and dt < dt_desde:
+            dt_i = item[0]
+            if dt_desde and dt_i < dt_desde:
                 continue
-            if dt_hasta and dt > dt_hasta:
+            if dt_hasta and dt_i > dt_hasta:
                 continue
             filtrados.append(item)
 
-        # Agrupar en sesiones de conexión por brecha temporal
         sesiones = []
         puntos_salida = []
         sesion_actual = None
-        dt_anterior = None
-        conversion_disponible = False
+        dt_ant = None
+        conv_disponible = False
 
-        for dt, fecha_str, raw_v, raw_u, v_v, v_mv, pre_cnum, pre_ctxt in filtrados:
-            if sesion_actual is None or (dt_anterior and (dt - dt_anterior).total_seconds() > gap_seg):
-                sesion_id = len(sesiones) + 1
+        for dt_i, f_str, raw_v, raw_u, v_v, v_mv, pre_cnum, pre_ctxt in filtrados:
+            if sesion_actual is None or (dt_ant and (dt_i - dt_ant).total_seconds() > gap_seg):
                 sesion_actual = {
-                    "sesion_id": sesion_id,
-                    "inicio": fecha_str,
-                    "fin": fecha_str,
+                    "sesion_id": len(sesiones) + 1,
+                    "inicio": f_str,
+                    "fin": f_str,
                     "muestras": 0,
                     "duracion_seg": 0,
                     "min_v": v_v,
                     "max_v": v_v,
                     "min_mag": None,
                     "max_mag": None,
-                    "_dt_ini": dt,
+                    "_dt_ini": dt_i,
                 }
                 sesiones.append(sesion_actual)
 
             if pre_cnum is not None or pre_ctxt:
                 c_num, c_txt, c_ok = pre_cnum, pre_ctxt or "", pre_cnum is not None
             else:
-                c_num, c_txt, c_ok = _convertir_con_modelo(raw_v, raw_u, modelo, telegram_manager)
+                c_num, c_txt, c_ok = _obtener_modelo_y_conversion(sensor_obj, raw_v, raw_u)
             if c_ok and c_num is not None:
-                conversion_disponible = True
+                conv_disponible = True
 
-            sesion_actual["fin"] = fecha_str
+            sesion_actual["fin"] = f_str
             sesion_actual["muestras"] += 1
-            sesion_actual["duracion_seg"] = max(0, int((dt - sesion_actual["_dt_ini"]).total_seconds()))
+            sesion_actual["duracion_seg"] = max(0, int((dt_i - sesion_actual["_dt_ini"]).total_seconds()))
             sesion_actual["min_v"] = min(sesion_actual["min_v"], v_v)
             sesion_actual["max_v"] = max(sesion_actual["max_v"], v_v)
             if c_num is not None:
@@ -579,14 +409,16 @@ def montar_dashboard(
                 sesion_actual["max_mag"] = c_num if sesion_actual["max_mag"] is None else max(sesion_actual["max_mag"], c_num)
 
             puntos_salida.append({
-                "fecha": fecha_str,
+                "fecha": f_str,
                 "sesion_id": sesion_actual["sesion_id"],
+                "valor": v_v,
+                "unidad": "V",
                 "voltaje_v": v_v,
                 "voltaje_mv": v_mv,
                 "convertido_num": c_num,
                 "convertido_texto": c_txt,
             })
-            dt_anterior = dt
+            dt_ant = dt_i
 
         for s in sesiones:
             s.pop("_dt_ini", None)
@@ -597,7 +429,6 @@ def montar_dashboard(
             if s["max_mag"] is not None:
                 s["max_mag"] = round(s["max_mag"], 3)
 
-        # Limitar tamaño máximo para mantener fluidez en navegador (conservando últimos 3500 pts)
         recortado = False
         if len(puntos_salida) > 3500:
             puntos_salida = puntos_salida[-3500:]
@@ -605,22 +436,20 @@ def montar_dashboard(
 
         return JSONResponse({
             "sensor_id": sid,
-            "referencia": info["referencia"] or sid,
-            "magnitud": info["magnitud"] or "Magnitud física",
-            "unidad_salida": info["unidad_salida"] or "",
-            "formula_tipo": info["formula_tipo"],
-            "ecuacion": info["ecuacion"],
-            "conversion_disponible": conversion_disponible,
+            "referencia": referencia_h,
+            "magnitud": magnitud_h,
+            "unidad_salida": unidad_h,
+            "conversion_disponible": conv_disponible,
             "total_puntos": len(puntos_salida),
             "recortado": recortado,
             "sesiones": list(reversed(sesiones)),
             "puntos": puntos_salida,
+            "historial": puntos_salida,
         })
 
     @app.get("/api/dashboard/estado")
     async def estado_dashboard():
-        ahora_local = datetime.now().astimezone()
-        ahora_iso = ahora_local.isoformat()
+        ahora_utc = datetime.now(timezone.utc).isoformat()
 
         mqtt_ok = False
         if mqtt_manager is not None and callable(getattr(mqtt_manager, "esta_conectado", None)):
@@ -629,6 +458,7 @@ def montar_dashboard(
             except Exception:
                 mqtt_ok = False
 
+        # Dispositivos y canales desde SensorManager
         dispositivos = {}
         estados_canales = {}
         eventos = []
@@ -658,8 +488,7 @@ def montar_dashboard(
             except Exception:
                 pass
 
-        senal_canal, canal_en_ref, canal_nombre, v_estado_mv, fecha_estado = _detectar_senal_canal(estados_canales)
-
+        # Sensor activo en memoria desde TelegramManager
         activo = {}
         verificado = False
         experimental = False
@@ -679,102 +508,693 @@ def montar_dashboard(
                 if callable(getattr(telegram_manager, "_hay_presencia_fisica_activa", None)):
                     presencia_fisica = bool(telegram_manager._hay_presencia_fisica_activa())
             except Exception:
-                logger.exception("Error leyendo TelegramManager para dashboard.")
+                logger.exception("Error leyendo estado de TelegramManager para dashboard.")
 
-        # Combinar evidencia física del controlador
-        presencia_real = bool(presencia_fisica or (senal_canal and not canal_en_ref))
-        identidad_confirmada = bool(
-            verificado
-            and activo.get("identificacion_confirmada")
-            and str(activo.get("sensor_id") or "").strip()
-        )
+        # Lectura en vivo (comparando todas las fuentes por timestamp real)
+        import unicodedata
+        from datetime import timedelta
 
-        # Estado UI estricto de 3 niveles (Req 5)
-        if presencia_real and identidad_confirmada:
-            estado_ui = "sensor_confirmado"
-            estado_ui_texto = "Sensor confirmado"
-        elif presencia_real:
-            estado_ui = "senal_sin_identificar"
-            estado_ui_texto = "Señal sin identificar"
-        else:
-            estado_ui = "sin_sensor"
-            estado_ui_texto = "Sin sensor"
+        def _parse_ts_utc(valor_ts):
+            if not valor_ts:
+                return None
+            s = str(valor_ts).strip()
+            if not s:
+                return None
+            try:
+                if s.endswith("Z"):
+                    s = s[:-1] + "+00:00"
+                dt = datetime.fromisoformat(s)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone(timezone.utc)
+            except Exception:
+                return None
 
-        # Resolver datos del sensor SOLO si está confirmado en esta sesión (Req 1)
-        sensor_id_activo = str(activo.get("sensor_id") or "").strip() if identidad_confirmada else ""
-        info_activo = (
-            _resolver_info_sensor(sensor_id=sensor_id_activo, activo=activo, telegram_manager=telegram_manager)
-            if identidad_confirmada
-            else {
-                "sensor_id": "",
-                "referencia": "No asignado",
-                "magnitud": "Sin definir",
-                "unidad_salida": "",
-                "pin": canal_nombre or "GPIO32",
-                "modelo": {},
-                "formula_tipo": "",
-                "ecuacion": "",
+        def _norm_key(texto):
+            s = unicodedata.normalize("NFKD", str(texto or "")).encode("ascii", "ignore").decode("ascii").lower()
+            out = []
+            prev_sep = False
+            for ch in s:
+                if ch.isalnum():
+                    out.append(ch)
+                    prev_sep = False
+                elif not prev_sep:
+                    out.append("_")
+                    prev_sep = True
+            return "".join(out).strip("_")
+
+        def _norm_compact(texto):
+            return _norm_key(texto).replace("_", "")
+
+        def _tokens_modelo(texto):
+            toks = set()
+            for part in _norm_key(texto).split("_"):
+                if len(part) >= 3 and any(c.isalpha() for c in part) and any(c.isdigit() for c in part):
+                    toks.add(part)
+            return toks
+
+        def _modelo_tiene_datos(mc):
+            if not isinstance(mc, dict) or not mc:
+                return False
+            claves_clave = (
+                "tipo_funcion", "tipo", "modelo_conversion", "funcion",
+                "ecuacion_legible", "ecuacion", "formula", "expresion",
+                "ecuacion_conversion", "formula_conversion", "parametros",
+            )
+            for k in claves_clave:
+                v = mc.get(k)
+                if isinstance(v, dict) and any(val not in (None, "", [], {}, 0, 0.0, False) for val in v.values()):
+                    return True
+                if isinstance(v, str) and v.strip():
+                    return True
+            return False
+
+        def _extraer_info_formula(modelo_dict, es_modelo=True):
+            if not isinstance(modelo_dict, dict) or not modelo_dict:
+                return "", ""
+            tipo_raw = str(
+                modelo_dict.get("tipo_funcion")
+                or (modelo_dict.get("tipo") if es_modelo else "")
+                or (modelo_dict.get("modelo_conversion") if isinstance(modelo_dict.get("modelo_conversion"), str) else "")
+                or modelo_dict.get("tipo_conversion")
+                or modelo_dict.get("tipo_formula")
+                or modelo_dict.get("funcion")
+                or ""
+            ).strip()
+            nombres_tipo = {
+                "steinhart_hart": "Steinhart-Hart (steinhart_hart)",
+                "umbral_binario": "Umbral binario (umbral_binario)",
+                "lineal": "Lineal (lineal)",
+                "polinomica": "Polinómica (polinomica)",
+                "exponencial": "Exponencial (exponencial)",
+                "logaritmica": "Logarítmica (logaritmica)",
+                "por_tramos": "Por tramos (por_tramos)",
+                "tabla": "Tabla / interpolación (tabla)",
+                "compuesta": "Compuesta (compuesta)",
+                "discreto": "Discreto / umbral (discreto)",
             }
-        )
+            tipo_fmt = nombres_tipo.get(tipo_raw.lower(), tipo_raw)
+            ecuacion_txt = str(
+                modelo_dict.get("ecuacion_legible")
+                or modelo_dict.get("ecuacion_conversion")
+                or modelo_dict.get("formula_conversion")
+                or modelo_dict.get("ecuacion_sugerida")
+                or modelo_dict.get("ecuacion")
+                or modelo_dict.get("formula")
+                or modelo_dict.get("expresion")
+                or ""
+            ).strip()
+            if not ecuacion_txt and tipo_raw:
+                p = modelo_dict.get("parametros") if isinstance(modelo_dict.get("parametros"), dict) else {}
+                tl = tipo_raw.lower()
+                if tl == "steinhart_hart":
+                    rf = p.get("r_fija", 10000)
+                    vcc = p.get("v_cc", 3.3)
+                    ecuacion_txt = (
+                        f"R_ntc = {rf} * ({vcc} / V_out - 1); "
+                        "1/T = A + B*ln(R_ntc) + C*(ln(R_ntc))^3; T(°C) = T(K) - 273.15"
+                    )
+                elif tl == "umbral_binario":
+                    umb = p.get("umbral")
+                    uni_in = modelo_dict.get("unidad_entrada") or "V"
+                    est_act = p.get("estado_activo") or "activo"
+                    est_ina = p.get("estado_inactivo") or "inactivo"
+                    activo_bajo = bool(p.get("activo_bajo", False))
+                    if umb is not None:
+                        op_act = "<=" if activo_bajo else ">="
+                        op_ina = ">" if activo_bajo else "<"
+                        ecuacion_txt = (
+                            f"Estado = 1 ({est_act}) si V_in {op_act} {umb} {uni_in}; "
+                            f"Estado = 0 ({est_ina}) si V_in {op_ina} {uni_in}"
+                        )
+                elif tl == "lineal":
+                    m = p.get("pendiente") or p.get("sensibilidad")
+                    b = p.get("offset_salida", 0.0)
+                    x0 = p.get("offset_entrada", 0.0)
+                    if m not in (None, 0, 0.0):
+                        if x0 not in (None, 0, 0.0):
+                            ecuacion_txt = f"y = {m} * (x - {x0}) + {b}"
+                        else:
+                            ecuacion_txt = f"y = {m} * x + {b}"
+                elif tl == "polinomica":
+                    coefs = p.get("coeficientes") or []
+                    if isinstance(coefs, list) and coefs:
+                        terminos = [f"{c}*x^{idx}" if idx > 0 else f"{c}" for idx, c in enumerate(coefs)]
+                        ecuacion_txt = "y = " + " + ".join(terminos)
+                elif tl in ("por_tramos", "tabla"):
+                    pts = p.get("puntos") or []
+                    if isinstance(pts, list) and pts:
+                        ecuacion_txt = f"Interpolación por tramos ({len(pts)} puntos de calibración)"
+            return tipo_fmt, ecuacion_txt
 
-        # Obtener lectura viva SOLO cuando hay presencia física real (Req 2)
+        def _formatear_rango(r_obj):
+            if not isinstance(r_obj, dict):
+                return ""
+            rmin = r_obj.get("min")
+            rmax = r_obj.get("max")
+            runi = str(r_obj.get("unidad") or "").strip()
+            if rmin is None and rmax is None:
+                return ""
+            return f"{rmin} a {rmax} {runi}".strip()
+
+        # Cargar siempre registros actualizados desde memoria y disco
+        base_dir = Path(__file__).resolve().parent
+        fichas_todas = {}
+        if telegram_manager is not None and callable(getattr(telegram_manager, "_obtener_fichas", None)):
+            try:
+                f_mem = telegram_manager._obtener_fichas()
+                if isinstance(f_mem, dict):
+                    fichas_todas = f_mem
+            except Exception:
+                pass
+        if not fichas_todas:
+            fp_fichas = base_dir / "fichas_sensores.json"
+            if fp_fichas.exists():
+                try:
+                    f_disk = json.loads(fp_fichas.read_text(encoding="utf-8"))
+                    if isinstance(f_disk, dict):
+                        fichas_todas = f_disk
+                except Exception:
+                    pass
+
+        perfiles_todos = {}
+        if telegram_manager is not None and callable(getattr(telegram_manager, "_obtener_datasheet_manager", None)):
+            try:
+                ds_mod = telegram_manager._obtener_datasheet_manager()
+                if ds_mod is not None and callable(getattr(ds_mod, "listar_perfiles", None)):
+                    p_mem = ds_mod.listar_perfiles()
+                    if isinstance(p_mem, dict):
+                        perfiles_todos = p_mem
+            except Exception:
+                pass
+        perfiles_dir = base_dir / "datasheets" / "perfiles"
+        if perfiles_dir.is_dir():
+            for pf in perfiles_dir.glob("*.json"):
+                try:
+                    pd = json.loads(pf.read_text(encoding="utf-8"))
+                    if isinstance(pd, dict):
+                        k_p = str(pd.get("referencia") or pd.get("clave_perfil") or pf.stem).strip()
+                        if k_p and k_p not in perfiles_todos:
+                            perfiles_todos[k_p] = pd
+                except Exception:
+                    pass
+
+        def _buscar_registros_relacionados(ref_txt, sid_txt="", clave_txt=""):
+            resultados = []
+            vistas = set()
+            objetivos_norm = {_norm_key(x) for x in (ref_txt, sid_txt, clave_txt) if str(x or "").strip()}
+            objetivos_norm.discard("")
+            objetivos_comp = {_norm_compact(x) for x in (ref_txt, sid_txt, clave_txt) if str(x or "").strip()}
+            objetivos_comp.discard("")
+            objetivos_tok = set()
+            for x in (ref_txt, clave_txt):
+                objetivos_tok |= _tokens_modelo(x)
+
+            def _coincide(k_item, d_item):
+                if not isinstance(d_item, dict):
+                    return False
+                cands = [
+                    k_item,
+                    d_item.get("referencia"),
+                    d_item.get("modelo"),
+                    d_item.get("nombre"),
+                    d_item.get("sensor_id"),
+                ]
+                for c in cands:
+                    if not c:
+                        continue
+                    cn = _norm_key(c)
+                    cc = _norm_compact(c)
+                    if cn in objetivos_norm or cc in objetivos_comp:
+                        return True
+                if objetivos_tok:
+                    toks_d = set()
+                    for c in cands:
+                        toks_d |= _tokens_modelo(c)
+                    if objetivos_tok & toks_d:
+                        return True
+                return False
+
+            for origen_dict in (fichas_todas, perfiles_todos):
+                if not isinstance(origen_dict, dict):
+                    continue
+                for k_item, d_item in origen_dict.items():
+                    if _coincide(k_item, d_item) and id(d_item) not in vistas:
+                        vistas.add(id(d_item))
+                        resultados.append(d_item)
+            return resultados
+
+        def _resolver_info_tecnica(ref_txt, sid_txt="", clave_txt="", ficha_item=None, perfil_item=None, ident_item=None, modelo_extra=None):
+            fuentes = []
+            for obj in (ficha_item, perfil_item):
+                if isinstance(obj, dict) and obj:
+                    fuentes.append(obj)
+            if isinstance(ident_item, dict):
+                conf = ident_item.get("identificacion_confirmada")
+                if isinstance(conf, dict) and isinstance(conf.get("datos"), dict):
+                    fuentes.append(conf["datos"])
+                if isinstance(ident_item.get("datos"), dict):
+                    fuentes.append(ident_item["datos"])
+                fuentes.append(ident_item)
+            fuentes.extend(_buscar_registros_relacionados(ref_txt, sid_txt, clave_txt))
+            # Segundo salto: si se encontro referencia/modelo via sensor_id, buscar tambien su ficha/perfil de modelo
+            refs_extra = set()
+            for f_tmp in list(fuentes):
+                if isinstance(f_tmp, dict):
+                    for ck in ("referencia", "modelo"):
+                        rv = str(f_tmp.get(ck) or "").strip()
+                        if rv and _norm_key(rv) != _norm_key(ref_txt):
+                            refs_extra.add(rv)
+            for rx in refs_extra:
+                for reg_rx in _buscar_registros_relacionados(rx):
+                    if all(id(reg_rx) != id(x) for x in fuentes):
+                        fuentes.append(reg_rx)
+
+            # Expandir sub-bloques tecnicos anidados
+            expandidas = []
+            for f in fuentes:
+                if not isinstance(f, dict):
+                    continue
+                expandidas.append(f)
+                for sub_k in ("datos_tecnicos_datasheet", "perfil_tecnico", "veredicto_preliminar", "veredicto_preliminar_foto"):
+                    sub = f.get(sub_k)
+                    if isinstance(sub, dict) and sub:
+                        expandidas.append(sub)
+
+            modelo_res = {}
+            if _modelo_tiene_datos(modelo_extra):
+                modelo_res = modelo_extra
+            else:
+                for f in expandidas:
+                    mc = f.get("modelo_conversion")
+                    if _modelo_tiene_datos(mc):
+                        modelo_res = mc
+                        break
+
+            f_tipo, f_ecu = _extraer_info_formula(modelo_res)
+
+            # Si no hay modelo calibrado, buscar formula/tipo documental o preliminar
+            if not f_tipo or not f_ecu:
+                for f in expandidas:
+                    t_alt, e_alt = _extraer_info_formula(f, es_modelo=False)
+                    if not f_tipo and t_alt:
+                        f_tipo = t_alt
+                    if not f_ecu and e_alt:
+                        f_ecu = e_alt
+                    if f_tipo and f_ecu:
+                        break
+
+            def _primer_texto(*claves):
+                for f in expandidas:
+                    for ck in claves:
+                        v = f.get(ck)
+                        if isinstance(v, str) and v.strip():
+                            return v.strip()
+                return ""
+
+            unidad_sal = (
+                str((modelo_res or {}).get("unidad_salida") or "").strip()
+                or _primer_texto("unidad_salida", "unidad_magnitud", "unidad")
+            )
+            rango_in = _formatear_rango((modelo_res or {}).get("rango_entrada"))
+            rango_out = _formatear_rango((modelo_res or {}).get("rango_salida"))
+            if not rango_out:
+                rango_out = _primer_texto("rango_medicion", "rango_operacion")
+
+            return {
+                "modelo": modelo_res,
+                "referencia": _primer_texto("referencia", "modelo"),
+                "formula_tipo": f_tipo,
+                "ecuacion": f_ecu,
+                "calibrado": bool(_modelo_tiene_datos(modelo_res)),
+                "fabricante": _primer_texto("fabricante"),
+                "magnitud": str((modelo_res or {}).get("magnitud") or "").strip() or _primer_texto("magnitud", "tipo"),
+                "unidad_salida": unidad_sal,
+                "tipo_senal": _primer_texto("tipo_senal", "interfaz"),
+                "rango_entrada": rango_in,
+                "rango_salida": rango_out,
+                "justificacion": _primer_texto("justificacion", "descripcion", "observaciones")[:450],
+            }
+
+        sensor_id_activo = str(activo.get("sensor_id") or "").strip()
+        dev_activo = str(activo.get("device_id") or activo.get("dispositivo_id") or "").strip()
+        ch_activo = str(activo.get("channel_id") or activo.get("canal_id") or "").strip()
+
+        def _parse_ts_valido(val_ts):
+            if val_ts is None:
+                return None
+            if isinstance(val_ts, (int, float)):
+                fv = float(val_ts)
+                if fv > 1e12:
+                    fv /= 1000.0
+                if fv < 1577836800:
+                    return None
+                try:
+                    return datetime.fromtimestamp(fv, tz=timezone.utc)
+                except Exception:
+                    return None
+            dt_ok = _parse_ts_utc(val_ts)
+            if dt_ok is not None and dt_ok.year >= 2020:
+                return dt_ok
+            return None
+
+        def _extraer_fecha_reg(d_obj):
+            if not isinstance(d_obj, dict):
+                return ""
+            for k_f in ("fecha_recepcion", "fecha", "ultima_actualizacion", "timestamp"):
+                v_f = d_obj.get(k_f)
+                if _parse_ts_valido(v_f) is not None:
+                    return str(v_f)
+            return ""
+
+        canal_con_senal = False
+        canal_en_ref = False
+        canal_v_mv = None
+        canal_fecha = ""
+        canales_vistos = 0
+        for ch_obj in (estados_canales or {}).values():
+            if not isinstance(ch_obj, dict):
+                continue
+            canales_vistos += 1
+            ev_ch = str(ch_obj.get("evento") or "").strip().lower()
+            est_ch = str(ch_obj.get("estado_canal") or "").strip().lower()
+            pres_ch = ch_obj.get("presencia_fisica_detectada")
+            ref_ch = ch_obj.get("referencia_desconexion_detectada")
+            fuera_ch = ch_obj.get("senal_fuera_referencia")
+            vmv_c = _a_float_seguro(ch_obj.get("voltaje_mV") if ch_obj.get("voltaje_mV") is not None else ch_obj.get("voltaje_mv"))
+            if vmv_c is not None:
+                canal_v_mv = vmv_c
+            f_c = _extraer_fecha_reg(ch_obj)
+            if f_c:
+                canal_fecha = f_c
+            if pres_ch is True or (fuera_ch is True and ref_ch is not True) or est_ch == "senal_detectada":
+                canal_con_senal = True
+            elif ref_ch is True or pres_ch is False or ev_ch == "canal_en_referencia" or est_ch in ("sin_sensor", "canal_en_referencia", "desconectado"):
+                canal_en_ref = True
+
+        if canales_vistos > 0:
+            presencia_real = bool(canal_con_senal or (presencia_fisica and not canal_en_ref))
+        else:
+            presencia_real = bool(presencia_fisica)
+
+        # Q1: Al reiniciar Mayrin, mantener "No asignado" hasta que exista confirmación explícita en esta sesión
+        confirmado_en_sesion = bool(verificado and sensor_id_activo)
+        if not confirmado_en_sesion:
+            sensor_id_activo = ""
+
+        # Clasificación de estado (Q5): Sin sensor / Señal sin identificar / Sensor confirmado
+        if not presencia_real:
+            estado_deteccion_texto = "Sin sensor"
+        elif confirmado_en_sesion:
+            estado_deteccion_texto = "Sensor confirmado"
+        else:
+            estado_deteccion_texto = "Señal sin identificar"
+
+        ahora_ts_now = datetime.now(timezone.utc).timestamp()
+        with buffer_lock:
+            prev_p = estado_sesion_dash.get("prev_presencia")
+            prev_sid = estado_sesion_dash.get("ultimo_sensor_id") or ""
+            if not presencia_real:
+                # Q2: Congelar ambas curvas al desconectar sin borrar las muestras válidas ya graficadas
+                estado_sesion_dash["grafica_congelada"] = True
+            else:
+                if prev_p is False or (sensor_id_activo and prev_sid and sensor_id_activo != prev_sid):
+                    buffer_vivo.clear()
+                    ultimo_punto_firma["firma"] = ""
+                    estado_sesion_dash["ts_inicio_sesion"] = ahora_ts_now - 2.0
+                estado_sesion_dash["grafica_congelada"] = False
+            estado_sesion_dash["prev_presencia"] = presencia_real
+            if sensor_id_activo:
+                estado_sesion_dash["ultimo_sensor_id"] = sensor_id_activo
+            grafica_congelada = bool(estado_sesion_dash.get("grafica_congelada"))
+            ts_inicio_sesion = float(estado_sesion_dash.get("ts_inicio_sesion") or 0.0)
+
+        candidatos = []
+
+        def _agregar_candidato(val, uni, fecha_str, prioridad, origen, flag_vivo=False):
+            if val is None:
+                return
+            v_v, _ = _normalizar_voltaje(val, uni)
+            if v_v is None:
+                return
+            ts_dt = _parse_ts_valido(fecha_str)
+            ts_ord = ts_dt.timestamp() if ts_dt is not None else 0.0
+            candidatos.append((ts_ord, prioridad, val, str(uni or ""), str(fecha_str or ""), origen, bool(flag_vivo)))
+
+        if confirmado_en_sesion:
+            _agregar_candidato(
+                activo.get("ultima_lectura_raw"),
+                activo.get("ultima_unidad_raw"),
+                activo.get("ultima_lectura_fecha"),
+                3,
+                "telegram_activo",
+                flag_vivo=True,
+            )
+
+        if telegram_manager is not None:
+            try:
+                if confirmado_en_sesion and callable(getattr(telegram_manager, "_obtener_lectura_actual_raw", None)):
+                    rv, ru, meta = telegram_manager._obtener_lectura_actual_raw(incluir_metadata=True)
+                    _agregar_candidato(
+                        rv,
+                        ru,
+                        _extraer_fecha_reg(meta or {}),
+                        2,
+                        str((meta or {}).get("origen") or "lectura_actual_raw"),
+                        flag_vivo=bool((meta or {}).get("en_vivo")),
+                    )
+            except Exception:
+                pass
+            try:
+                dev_exp, ch_exp = dev_activo, ch_activo
+                if (not dev_exp or not ch_exp) and callable(getattr(telegram_manager, "_datos_canal_experimental", None)):
+                    dev_exp, ch_exp = telegram_manager._datos_canal_experimental()
+                if callable(getattr(telegram_manager, "_obtener_telemetria_pendiente_reciente", None)):
+                    pend = telegram_manager._obtener_telemetria_pendiente_reciente(
+                        device_id=dev_exp or None, channel_id=ch_exp or None
+                    )
+                    if isinstance(pend, dict):
+                        _agregar_candidato(
+                            pend.get("valor"),
+                            pend.get("unidad"),
+                            _extraer_fecha_reg(pend),
+                            5,
+                            "telemetria_pendiente_reciente",
+                            flag_vivo=True,
+                        )
+            except Exception:
+                pass
+
+        pends_canal = []
+        if sensor_manager is not None:
+            try:
+                if dev_activo and ch_activo and callable(getattr(sensor_manager, "obtener_ultima_lectura_canal", None)):
+                    reg = sensor_manager.obtener_ultima_lectura_canal(dev_activo, ch_activo)
+                    if isinstance(reg, dict):
+                        _agregar_candidato(
+                            reg.get("valor"),
+                            reg.get("unidad"),
+                            _extraer_fecha_reg(reg),
+                            1,
+                            "sm_canal",
+                        )
+            except Exception:
+                pass
+            try:
+                if callable(getattr(sensor_manager, "obtener_lecturas_sin_asignar", None)):
+                    pends = sensor_manager.obtener_lecturas_sin_asignar(limite=120) or []
+                    dev_low = dev_activo.lower()
+                    ch_low = ch_activo.lower()
+                    estrictos = []
+                    por_canal = []
+                    for p in pends:
+                        if not isinstance(p, dict):
+                            continue
+                        p_dev = str(p.get("dispositivo_id") or p.get("device_id") or "").strip().lower()
+                        p_ch = str(p.get("canal_id") or p.get("channel_id") or "").strip().lower()
+                        ok_dev = (not dev_low) or (not p_dev) or (p_dev == dev_low)
+                        ok_ch = (not ch_low) or (not p_ch) or (p_ch == ch_low)
+                        if ok_dev and ok_ch:
+                            estrictos.append(p)
+                        elif ok_ch:
+                            por_canal.append(p)
+                    pends_canal = estrictos if estrictos else por_canal
+                    for p in pends_canal[-40:]:
+                        _agregar_candidato(
+                            p.get("valor"),
+                            p.get("unidad"),
+                            _extraer_fecha_reg(p),
+                            6,
+                            "sm_pendiente_vivo",
+                            flag_vivo=True,
+                        )
+            except Exception:
+                pass
+
         raw_val = None
         raw_uni = ""
         fecha_lectura = ""
-        origen_lectura = "ninguno"
+        en_vivo = False
+        origen_lectura = "sin_lectura"
+        if candidatos:
+            candidatos.sort(key=lambda c: (c[0], c[1]))
+            ts_ord, _, raw_val, raw_uni, fecha_lectura, origen_lectura, flag_v = candidatos[-1]
+            en_vivo = bool(flag_v or (ts_ord > 0 and (ahora_ts_now - ts_ord) <= 120))
 
-        if estado_ui == "sensor_confirmado" and telegram_manager is not None:
-            try:
-                if callable(getattr(telegram_manager, "_obtener_lectura_actual_raw", None)):
-                    rv, ru, meta = telegram_manager._obtener_lectura_actual_raw(incluir_metadata=True)
-                    if rv is not None:
-                        raw_val = rv
-                        raw_uni = str(ru or "V")
-                        fecha_lectura = str((meta or {}).get("fecha") or activo.get("ultima_lectura_fecha") or ahora_iso)
-                        origen_lectura = str((meta or {}).get("origen") or "tiempo_real")
-            except Exception:
-                pass
-            if raw_val is None and sensor_id_activo and sensor_manager is not None:
-                try:
-                    if callable(getattr(sensor_manager, "obtener_ultima_lectura", None)):
-                        ul = sensor_manager.obtener_ultima_lectura(sensor_id_activo)
-                        if isinstance(ul, dict) and not _es_lectura_en_referencia(ul, None):
-                            raw_val = ul.get("valor")
-                            raw_uni = str(ul.get("unidad") or "V")
-                            fecha_lectura = str(ul.get("fecha") or ahora_iso)
-                            origen_lectura = "sensor_manager_ultima"
-                except Exception:
-                    pass
-        elif estado_ui == "senal_sin_identificar":
-            if v_estado_mv is not None:
-                raw_val = v_estado_mv
+        # Q2: Al desconectar, mostrar solo el voltaje de referencia en el KPI ADC y no inyectarlo en las curvas
+        if not presencia_real:
+            en_vivo = False
+            if canal_v_mv is not None:
+                raw_val = canal_v_mv
                 raw_uni = "mV"
-                fecha_lectura = fecha_estado or ahora_iso
-                origen_lectura = "canal_sin_identificar"
-            elif sensor_manager is not None and callable(getattr(sensor_manager, "obtener_lecturas_sin_asignar", None)):
-                try:
-                    pends = sensor_manager.obtener_lecturas_sin_asignar(limite=1) or []
-                    if pends and isinstance(pends[-1], dict):
-                        raw_val = pends[-1].get("valor")
-                        raw_uni = str(pends[-1].get("unidad") or "V")
-                        fecha_lectura = str(pends[-1].get("fecha") or ahora_iso)
-                        origen_lectura = "pendientes_sin_identificar"
-                except Exception:
-                    pass
+                fecha_lectura = canal_fecha or fecha_lectura
+                origen_lectura = "canal_en_referencia"
 
         voltaje_v, voltaje_mv = _normalizar_voltaje(raw_val, raw_uni)
-        conv_num, conv_texto, conv_ok = (
-            _convertir_con_modelo(raw_val, raw_uni, info_activo["modelo"], telegram_manager)
-            if estado_ui == "sensor_confirmado"
-            else (None, "", False)
+        ref_activa_pre = str(activo.get("referencia") or "").strip() if confirmado_en_sesion else ""
+        info_activa_pre = _resolver_info_tecnica(
+            ref_txt=ref_activa_pre,
+            sid_txt=sensor_id_activo,
+            ficha_item=activo if confirmado_en_sesion else {},
+            perfil_item=activo.get("perfil_tecnico") if confirmado_en_sesion else None,
+            modelo_extra=activo.get("modelo_conversion") if confirmado_en_sesion else None,
+        )
+        activo_conv = dict(activo) if confirmado_en_sesion else {}
+        if confirmado_en_sesion and not _modelo_tiene_datos(activo_conv.get("modelo_conversion")) and _modelo_tiene_datos(info_activa_pre.get("modelo")):
+            activo_conv["modelo_conversion"] = info_activa_pre["modelo"]
+            if not activo_conv.get("unidad_salida") and info_activa_pre.get("unidad_salida"):
+                activo_conv["unidad_salida"] = info_activa_pre["unidad_salida"]
+            if not activo_conv.get("magnitud") and info_activa_pre.get("magnitud"):
+                activo_conv["magnitud"] = info_activa_pre["magnitud"]
+
+        if presencia_real and confirmado_en_sesion:
+            conv_num, conv_texto, conv_ok = _obtener_modelo_y_conversion(activo_conv, raw_val, raw_uni)
+        else:
+            conv_num, conv_texto, conv_ok = (None, "", False)
+
+        # Q5: Guardar última lectura válida mientras haya presencia física real
+        if presencia_real and voltaje_v is not None:
+            with buffer_lock:
+                estado_sesion_dash["ultimo_conectado_info"] = {
+                    "sensor_id": sensor_id_activo or "sin_asignar",
+                    "referencia": (str(activo.get("referencia") or "").strip() if confirmado_en_sesion else "Señal sin identificar"),
+                    "hora": fecha_lectura or ahora_utc,
+                    "voltaje_v": round(voltaje_v, 4),
+                    "convertido_texto": conv_texto if confirmado_en_sesion else "",
+                }
+
+        # Q2: Solo agregar puntos al buffer cuando hay presencia real (congelado total al desconectar)
+        if presencia_real and not grafica_congelada and voltaje_v is not None and (confirmado_en_sesion or experimental or en_vivo):
+            firma = f"{fecha_lectura}|{round(voltaje_v, 4)}|{conv_texto}"
+            with buffer_lock:
+                if firma != ultimo_punto_firma["firma"] or len(buffer_vivo) == 0:
+                    ultimo_punto_firma["firma"] = firma
+                    buffer_vivo.append({
+                        "fecha": fecha_lectura or ahora_utc,
+                        "voltaje_v": voltaje_v,
+                        "voltaje_mv": voltaje_mv,
+                        "convertido_num": conv_num if confirmado_en_sesion else None,
+                        "convertido_texto": conv_texto if confirmado_en_sesion else "",
+                    })
+
+        historial_activo = []
+        max_ts_persistido = 0.0
+        if confirmado_en_sesion and sensor_id_activo and sensor_manager is not None and callable(getattr(sensor_manager, "obtener_historial", None)):
+            try:
+                hist_raw = sensor_manager.obtener_historial(sensor_id_activo) or []
+                for h in hist_raw[-120:]:
+                    if not isinstance(h, dict):
+                        continue
+                    hv_v, hv_mv = _normalizar_voltaje(h.get("valor"), h.get("unidad"))
+                    if hv_v is None:
+                        continue
+                    f_h = _extraer_fecha_reg(h)
+                    dt_h = _parse_ts_valido(f_h)
+                    if dt_h is not None:
+                        if ts_inicio_sesion > 0 and dt_h.timestamp() < ts_inicio_sesion:
+                            continue
+                        max_ts_persistido = max(max_ts_persistido, dt_h.timestamp())
+                    h_cnum, h_ctxt, _ = _obtener_modelo_y_conversion(activo_conv, h.get("valor"), h.get("unidad"))
+                    historial_activo.append({
+                        "fecha": f_h,
+                        "voltaje_v": hv_v,
+                        "voltaje_mv": hv_mv,
+                        "convertido_num": h_cnum,
+                        "convertido_texto": h_ctxt,
+                    })
+            except Exception:
+                pass
+
+        fechas_vistas = {p["fecha"] for p in historial_activo if p.get("fecha")}
+        if presencia_real and pends_canal:
+            for p in pends_canal[-120:]:
+                f_p = _extraer_fecha_reg(p)
+                if not f_p or f_p in fechas_vistas:
+                    continue
+                dt_p = _parse_ts_valido(f_p)
+                if dt_p is None:
+                    continue
+                ts_p = dt_p.timestamp()
+                if ts_inicio_sesion > 0 and ts_p < ts_inicio_sesion:
+                    continue
+                if max_ts_persistido > 0 and ts_p < max_ts_persistido:
+                    continue
+                pv_v, pv_mv = _normalizar_voltaje(p.get("valor"), p.get("unidad"))
+                if pv_v is None:
+                    continue
+                if confirmado_en_sesion:
+                    p_cnum, p_ctxt, _ = _obtener_modelo_y_conversion(activo_conv, p.get("valor"), p.get("unidad"))
+                else:
+                    p_cnum, p_ctxt = (None, "")
+                fechas_vistas.add(f_p)
+                historial_activo.append({
+                    "fecha": f_p,
+                    "voltaje_v": pv_v,
+                    "voltaje_mv": pv_mv,
+                    "convertido_num": p_cnum,
+                    "convertido_texto": p_ctxt,
+                })
+
+        with buffer_lock:
+            for bp in buffer_vivo:
+                f_bp = bp.get("fecha") or ""
+                if not f_bp or f_bp not in fechas_vistas:
+                    fechas_vistas.add(f_bp)
+                    p_copy = copy.deepcopy(bp)
+                    if not confirmado_en_sesion:
+                        p_copy["convertido_num"] = None
+                        p_copy["convertido_texto"] = ""
+                    historial_activo.append(p_copy)
+            ultimo_conectado_snapshot = copy.deepcopy(estado_sesion_dash.get("ultimo_conectado_info") or {})
+
+        historial_activo.sort(
+            key=lambda p: (_parse_ts_valido(p.get("fecha")).timestamp() if _parse_ts_valido(p.get("fecha")) else 0.0)
+        )
+        tz_col = timezone(timedelta(hours=-5))
+        ult_dt = _parse_ts_valido(historial_activo[-1].get("fecha")) if historial_activo else None
+        if ult_dt is not None:
+            dia_reciente = ult_dt.astimezone(tz_col).date()
+            solo_hoy = [
+                p for p in historial_activo
+                if (_parse_ts_valido(p.get("fecha")) is not None and _parse_ts_valido(p.get("fecha")).astimezone(tz_col).date() == dia_reciente)
+            ]
+            if solo_hoy:
+                historial_activo = solo_hoy
+        historial_activo = historial_activo[-120:]
+
+        # Resolver informacion tecnica actualizada del sensor activo
+        ref_activa = str(activo.get("referencia") or "").strip()
+        info_activa = _resolver_info_tecnica(
+            ref_txt=ref_activa,
+            sid_txt=sensor_id_activo,
+            ficha_item=activo,
+            perfil_item=activo.get("perfil_tecnico"),
+            modelo_extra=activo.get("modelo_conversion"),
         )
 
-        # Catálogo unificado de sensores registrados + sensores en DB
+        # Catalogo de sensores registrados (siempre actualizado desde todos los registros)
         sensores_catalogo = []
-        ids_en_catalogo = set()
         foto_activo_nombre = ""
-        ref_activa = info_activo["referencia"] if identidad_confirmada else ""
-
         if telegram_manager is not None and callable(getattr(telegram_manager, "_listar_sensores_registrados_disponibles", None)):
             try:
                 disponibles = telegram_manager._listar_sensores_registrados_disponibles() or []
@@ -784,258 +1204,236 @@ def montar_dashboard(
                     foto_nom = _extraer_foto_item(item, telegram_manager=telegram_manager)
                     sid = str(item.get("sensor_id") or "").strip()
                     ref = str(item.get("referencia") or item.get("clave") or f"Sensor {idx}").strip()
-                    if not foto_activo_nombre and foto_nom and identidad_confirmada:
-                        if (sensor_id_activo and sid == sensor_id_activo) or (
-                            ref_activa and ref.lower() == ref_activa.lower()
-                        ):
-                            foto_activo_nombre = foto_nom
+                    es_el_activo = bool(
+                        (sensor_id_activo and sid == sensor_id_activo)
+                        or (ref_activa and _norm_compact(ref) == _norm_compact(ref_activa))
+                    )
+                    if not foto_activo_nombre and foto_nom and es_el_activo:
+                        foto_activo_nombre = foto_nom
+
                     lect_db = item.get("lectura_db") if isinstance(item.get("lectura_db"), dict) else {}
                     ficha = item.get("ficha") if isinstance(item.get("ficha"), dict) else {}
                     perfil = item.get("perfil_tecnico") if isinstance(item.get("perfil_tecnico"), dict) else {}
-                    info_cat = _resolver_info_sensor(sensor_id=sid, referencia=ref, telegram_manager=telegram_manager)
-                    if sid:
-                        ids_en_catalogo.add(sid)
+                    ident = item.get("identificacion") if isinstance(item.get("identificacion"), dict) else {}
+
+                    info_tec = _resolver_info_tecnica(
+                        ref_txt=ref,
+                        sid_txt=sid,
+                        clave_txt=str(item.get("clave") or ""),
+                        ficha_item=ficha,
+                        perfil_item=perfil,
+                        ident_item=ident,
+                        modelo_extra=(info_activa["modelo"] if es_el_activo else None),
+                    )
+
+                    ult_val = lect_db.get("valor")
+                    ult_uni = str(lect_db.get("unidad") or item.get("unidad") or "")
+                    ult_fecha = str(lect_db.get("fecha") or "")
+                    if es_el_activo and raw_val is not None:
+                        ult_val = _a_float_seguro(raw_val)
+                        ult_uni = raw_uni or ult_uni
+                        ult_fecha = fecha_lectura or ult_fecha
+
                     sensores_catalogo.append({
                         "indice": idx,
                         "sensor_id": sid,
                         "fuente": str(item.get("fuente") or "ficha_modelo"),
                         "referencia": ref,
-                        "fabricante": str(item.get("fabricante") or ficha.get("fabricante") or ""),
-                        "magnitud": info_cat["magnitud"] or str(item.get("magnitud") or ""),
-                        "unidad_salida": info_cat["unidad_salida"],
-                        "pin": str(item.get("pin") or ficha.get("canal_id") or "GPIO32"),
-                        "ultima_lectura": lect_db.get("valor"),
-                        "unidad": str(lect_db.get("unidad") or item.get("unidad") or ""),
-                        "fecha_ultima_lectura": str(lect_db.get("fecha") or ""),
+                        "fabricante": str(item.get("fabricante") or info_tec["fabricante"] or ""),
+                        "magnitud": str(item.get("magnitud") or info_tec["magnitud"] or ""),
+                        "unidad_salida": info_tec["unidad_salida"],
+                        "tipo_senal": info_tec["tipo_senal"],
+                        "rango_entrada": info_tec["rango_entrada"],
+                        "rango_salida": info_tec["rango_salida"],
+                        "pin": str(item.get("pin") or ficha.get("canal_id") or "No indicado"),
+                        "ultima_lectura": ult_val,
+                        "unidad": ult_uni,
+                        "fecha_ultima_lectura": ult_fecha,
                         "foto_url": f"/api/dashboard/foto/{foto_nom}" if foto_nom else "",
-                        "formula_tipo": info_cat["formula_tipo"],
-                        "ecuacion": info_cat["ecuacion"],
-                        "justificacion": str(perfil.get("justificacion") or ficha.get("descripcion") or "")[:450],
+                        "formula_tipo": info_tec["formula_tipo"],
+                        "ecuacion": info_tec["ecuacion"],
+                        "calibrado": info_tec["calibrado"],
+                        "justificacion": info_tec["justificacion"],
                     })
             except Exception:
                 logger.exception("Error listando catálogo de sensores para dashboard.")
 
-        # Añadir sensores presentes en SensorManager con historial que no estuvieran en el catálogo
-        if sensor_manager is not None and callable(getattr(sensor_manager, "obtener_sensores", None)):
-            try:
-                todos_db = sensor_manager.obtener_sensores() or {}
-                if isinstance(todos_db, dict):
-                    for sid_db, reg_db in todos_db.items():
-                        sid_clean = str(sid_db or "").strip()
-                        if not sid_clean or sid_clean in ids_en_catalogo:
-                            continue
-                        info_db = _resolver_info_sensor(sensor_id=sid_clean, telegram_manager=telegram_manager)
-                        sensores_catalogo.append({
-                            "indice": len(sensores_catalogo) + 1,
-                            "sensor_id": sid_clean,
-                            "fuente": "sensor_db",
-                            "referencia": info_db["referencia"] or sid_clean,
-                            "fabricante": "",
-                            "magnitud": info_db["magnitud"] or "",
-                            "unidad_salida": info_db["unidad_salida"],
-                            "pin": info_db["pin"] or "GPIO32",
-                            "ultima_lectura": reg_db.get("valor") if isinstance(reg_db, dict) else None,
-                            "unidad": str(reg_db.get("unidad") or "") if isinstance(reg_db, dict) else "",
-                            "fecha_ultima_lectura": str(reg_db.get("fecha") or "") if isinstance(reg_db, dict) else "",
-                            "foto_url": "",
-                            "formula_tipo": info_db["formula_tipo"],
-                            "ecuacion": info_db["ecuacion"],
-                            "justificacion": "",
-                        })
-            except Exception:
-                pass
-
-        # Gestión del buffer vivo y congelación total de AMBAS curvas (Req 2)
-        with buffer_lock:
-            if estado_ui == "sensor_confirmado":
-                # Si cambió de sensor confirmado o arranca nueva sesión, reiniciar trazo vivo
-                if estado_vivo["sensor_id_trazo"] != sensor_id_activo or estado_vivo["grafica_congelada"]:
-                    estado_vivo["buffer"].clear()
-                    estado_vivo["ultima_firma"] = ""
-                    estado_vivo["sensor_id_trazo"] = sensor_id_activo
-                    estado_vivo["grafica_congelada"] = False
-                    # Precargar solo los últimos puntos recientes de hoy (< 10 min) de este sensor para continuidad
-                    if sensor_manager is not None and callable(getattr(sensor_manager, "obtener_historial", None)):
-                        try:
-                            hist_rec = sensor_manager.obtener_historial(sensor_id_activo) or []
-                            corte = ahora_local - timedelta(minutes=10)
-                            for h in hist_rec[-120:]:
-                                if not isinstance(h, dict):
-                                    continue
-                                hv_v, hv_mv = _normalizar_voltaje(h.get("valor"), h.get("unidad"))
-                                if hv_v is None or _es_lectura_en_referencia(h, hv_mv):
-                                    continue
-                                f_h = str(h.get("fecha") or h.get("timestamp") or "")
-                                dt_h = _parsear_fecha_iso(f_h)
-                                if dt_h is None or dt_h < corte:
-                                    continue
-                                hc_n, hc_t, _ = _convertir_con_modelo(
-                                    h.get("valor"), h.get("unidad") or "V", info_activo["modelo"], telegram_manager
-                                )
-                                estado_vivo["buffer"].append({
-                                    "fecha": f_h,
-                                    "voltaje_v": hv_v,
-                                    "voltaje_mv": hv_mv,
-                                    "convertido_num": hc_n,
-                                    "convertido_texto": hc_t,
-                                })
-                        except Exception:
-                            pass
-
-                # Agregar punto nuevo SOLO si es válido y no está en banda de referencia de desconexión
-                if voltaje_v is not None and not canal_en_ref:
-                    firma = f"{fecha_lectura}|{voltaje_v}|{conv_texto}"
-                    if firma != estado_vivo["ultima_firma"] or len(estado_vivo["buffer"]) == 0:
-                        estado_vivo["ultima_firma"] = firma
-                        punto_nuevo = {
-                            "fecha": fecha_lectura or ahora_iso,
-                            "voltaje_v": voltaje_v,
-                            "voltaje_mv": voltaje_mv,
-                            "convertido_num": conv_num,
-                            "convertido_texto": conv_texto,
-                        }
-                        estado_vivo["buffer"].append(punto_nuevo)
-                        estado_vivo["meta_trazo"] = {
-                            "sensor_id": sensor_id_activo,
-                            "referencia": info_activo["referencia"],
-                            "magnitud": info_activo["magnitud"],
-                            "unidad_salida": info_activo["unidad_salida"],
-                            "pin": info_activo["pin"],
-                            "formula_tipo": info_activo["formula_tipo"],
-                            "ecuacion": info_activo["ecuacion"],
-                            "foto_url": f"/api/dashboard/foto/{foto_activo_nombre}" if foto_activo_nombre else "",
-                            "ultimo_punto": copy.deepcopy(punto_nuevo),
-                        }
-                        # Actualizar «Último sensor conectado» persistente (Req 5)
-                        nuevo_ultimo = {
-                            "sensor_id": sensor_id_activo,
-                            "referencia": info_activo["referencia"] or sensor_id_activo,
-                            "magnitud": info_activo["magnitud"] or "",
-                            "unidad_salida": info_activo["unidad_salida"] or "",
-                            "voltaje_v": voltaje_v,
-                            "voltaje_mv": voltaje_mv,
-                            "valor_convertido_num": conv_num,
-                            "valor_convertido_texto": conv_texto,
-                            "fecha": fecha_lectura or ahora_iso,
-                        }
-                        cambio_ultimo = (
-                            estado_vivo["ultimo_sensor"].get("sensor_id") != nuevo_ultimo["sensor_id"]
-                            or estado_vivo["ultimo_sensor"].get("fecha") != nuevo_ultimo["fecha"]
-                        )
-                        estado_vivo["ultimo_sensor"] = nuevo_ultimo
-                        if cambio_ultimo:
-                            _guardar_json_seguro(ARCHIVO_ULTIMO_SENSOR, nuevo_ultimo)
-
-            else:
-                # Si había un trazo previo activo y se desconectó (o aún no se identifica nuevo sensor), CONGELAR AMBAS CURVAS
-                if len(estado_vivo["buffer"]) > 0 and not estado_vivo["grafica_congelada"]:
-                    # Depurar posible transitorio de desconexión (~142 mV) en los últimos 2 puntos
-                    for _ in range(2):
-                        if not estado_vivo["buffer"]:
-                            break
-                        ult = estado_vivo["buffer"][-1]
-                        ult_mv = _a_float_seguro(ult.get("voltaje_mv"))
-                        if ult_mv is not None and abs(ult_mv - REF_DESCONECTADO_MV) <= TOL_TRANSITORIO_DESCONEXION_MV:
-                            estado_vivo["buffer"].pop()
-                        else:
-                            break
-                    if len(estado_vivo["buffer"]) > 0:
-                        estado_vivo["grafica_congelada"] = True
-                        estado_vivo["meta_trazo"]["ultimo_punto"] = copy.deepcopy(estado_vivo["buffer"][-1])
-
-            estado_vivo["prev_presencia"] = presencia_real
-            historial_vivo = list(estado_vivo["buffer"])
-            grafica_congelada = bool(estado_vivo["grafica_congelada"] and len(historial_vivo) > 0)
-            meta_trazo = copy.deepcopy(estado_vivo["meta_trazo"]) if grafica_congelada else {}
-            ultimo_sensor_info = copy.deepcopy(estado_vivo["ultimo_sensor"])
-
-        # Si está congelada, conservar metadatos del trazo para que los ejes y unidades no se rompan
-        ult_pt_congelado = meta_trazo.get("ultimo_punto") if isinstance(meta_trazo, dict) else None
-        if grafica_congelada and isinstance(ult_pt_congelado, dict):
-            grafica_magnitud = meta_trazo.get("magnitud") or "Magnitud física"
-            grafica_unidad = meta_trazo.get("unidad_salida") or ""
-            grafica_referencia = meta_trazo.get("referencia") or "Sensor anterior"
-            grafica_pin = meta_trazo.get("pin") or "GPIO32"
-        else:
-            grafica_magnitud = info_activo["magnitud"] or "Magnitud física"
-            grafica_unidad = info_activo["unidad_salida"] or ""
-            grafica_referencia = info_activo["referencia"]
-            grafica_pin = info_activo["pin"] or "GPIO32"
-
-        # En KPI de voltaje: si está desconectado, no contaminar la gráfica; mostrar último valor congelado o pin en referencia
-        kpi_voltaje_v = voltaje_v
-        kpi_voltaje_mv = voltaje_mv
-        if estado_ui == "sin_sensor":
-            if grafica_congelada and isinstance(ult_pt_congelado, dict):
-                kpi_voltaje_v = ult_pt_congelado.get("voltaje_v")
-                kpi_voltaje_mv = ult_pt_congelado.get("voltaje_mv")
-            else:
-                kpi_voltaje_v = None
-                kpi_voltaje_mv = v_estado_mv
+        modo = "verificado" if verificado else ("experimental" if experimental else "en_espera")
 
         return JSONResponse({
-            "timestamp_utc": ahora_iso,
+            "timestamp_utc": ahora_utc,
             "dashboard_url": obtener_url_dashboard(config),
             "mqtt_conectado": mqtt_ok,
             "dispositivos": dispositivos,
             "canales": estados_canales,
-            "ultimo_sensor_conectado": ultimo_sensor_info,
             "sensor_activo": {
-                "estado_ui": estado_ui,
-                "estado_ui_texto": estado_ui_texto,
-                "modo": "verificado" if estado_ui == "sensor_confirmado" else ("sin_identificar" if estado_ui == "senal_sin_identificar" else "en_espera"),
-                "verificado": estado_ui == "sensor_confirmado",
-                "experimental": False,
-                "conectado": presencia_real,
-                "presencia_fisica": presencia_real,
-                "grafica_congelada": grafica_congelada,
+                "modo": modo,
+                "verificado": bool(confirmado_en_sesion),
+                "experimental": experimental,
+                "conectado": bool(presencia_real),
+                "presencia_fisica": bool(presencia_real),
+                "grafica_congelada": bool(grafica_congelada),
+                "confirmado_en_sesion": bool(confirmado_en_sesion),
+                "estado_deteccion": estado_deteccion_texto,
+                "ultimo_conectado": ultimo_conectado_snapshot,
+                "sensor_id": sensor_id_activo if confirmado_en_sesion else "",
+                "referencia": ref_activa or info_activa.get("referencia") or "Sin sensor confirmado",
+                "magnitud": str(activo.get("magnitud") or info_activa["magnitud"] or "Magnitud no definida"),
+                "unidad_salida": str(activo.get("unidad_salida") or info_activa["unidad_salida"] or ""),
+                "pin": str(activo.get("canal_id") or activo.get("pin") or "GPIO32"),
+                "formula_tipo": info_activa["formula_tipo"],
+                "ecuacion": info_activa["ecuacion"],
+                "rango_salida": info_activa["rango_salida"],
                 "origen_lectura": origen_lectura,
-                "sensor_id": sensor_id_activo,
-                "referencia": info_activo["referencia"] if identidad_confirmada else ("Señal sin identificar" if estado_ui == "senal_sin_identificar" else "No asignado"),
-                "magnitud": info_activo["magnitud"] if identidad_confirmada else "Sin definir",
-                "unidad_salida": info_activo["unidad_salida"] if identidad_confirmada else "",
-                "pin": info_activo["pin"] or "GPIO32",
-                "formula_tipo": info_activo["formula_tipo"] if identidad_confirmada else "",
-                "ecuacion": info_activo["ecuacion"] if identidad_confirmada else "",
                 "valor_raw": _a_float_seguro(raw_val),
                 "unidad_raw": raw_uni,
-                "voltaje_v": kpi_voltaje_v,
-                "voltaje_mv": kpi_voltaje_mv,
-                "voltaje_canal_mv": v_estado_mv,
-                "valor_convertido_num": (
-                    conv_num
-                    if estado_ui == "sensor_confirmado"
-                    else (ult_pt_congelado.get("convertido_num") if grafica_congelada and isinstance(ult_pt_congelado, dict) else None)
-                ),
-                "valor_convertido_texto": (
-                    conv_texto
-                    if estado_ui == "sensor_confirmado"
-                    else (ult_pt_congelado.get("convertido_texto") or "" if grafica_congelada and isinstance(ult_pt_congelado, dict) else "")
-                ),
-                "conversion_ok": bool(
-                    conv_ok
-                    if estado_ui == "sensor_confirmado"
-                    else (grafica_congelada and isinstance(ult_pt_congelado, dict) and ult_pt_congelado.get("convertido_num") is not None)
-                ),
-                "fecha_lectura": (
-                    fecha_lectura
-                    if estado_ui == "sensor_confirmado"
-                    else (ult_pt_congelado.get("fecha") or "" if grafica_congelada and isinstance(ult_pt_congelado, dict) else fecha_lectura)
-                ),
+                "voltaje_v": voltaje_v,
+                "voltaje_mv": voltaje_mv,
+                "valor_convertido_num": conv_num,
+                "valor_convertido_texto": conv_texto,
+                "conversion_ok": conv_ok,
+                "fecha_lectura": fecha_lectura,
                 "foto_url": f"/api/dashboard/foto/{foto_activo_nombre}" if foto_activo_nombre else "",
-                "grafica_meta": {
-                    "referencia": grafica_referencia,
-                    "magnitud": grafica_magnitud,
-                    "unidad_salida": grafica_unidad,
-                    "pin": grafica_pin,
-                },
-                "historial": historial_vivo,
+                "historial": historial_activo,
             },
             "sensores_registrados": sensores_catalogo,
             "eventos": eventos,
         })
 
-    logger.info("Dashboard web de Mayrin v2 montado en /dashboard (API: /api/dashboard/estado)")
+    # MAYRIN_LAB_API_START
+    import asyncio as _dash_asyncio
+    import inspect as _dash_inspect
+    from fastapi import Request as _DashRequest
+
+    def _lab_diagnostico_local(payload: dict, motivo: str = "") -> str:
+        sensor = payload.get("sensor") or "Sensor activo"
+        serie = payload.get("serie_activa") or "lectura"
+        ventana = payload.get("ventana_texto") or "ventana actual"
+        st = payload.get("stats") or {}
+        n = st.get("n") or 0
+        if n == 0:
+            return "No hay muestras suficientes en la ventana seleccionada para emitir un diagnóstico."
+        media = st.get("media_txt") or "—"
+        moda = st.get("moda_txt") or "—"
+        std = st.get("std_txt") or "—"
+        rango = st.get("rango_txt") or "—"
+        tasa = st.get("tasa_txt") or "—"
+        hz = st.get("hz_txt") or "—"
+        ruido = st.get("ruido_mv_txt") or "—"
+        alerta = payload.get("alerta_estado") or "Normal"
+        lineas = [
+            f"• Resumen ({sensor} · {serie} · {ventana}, N={n}): media {media}, moda {moda}, desviación estándar {std} y rango {rango}.",
+            f"• Tendencia y dinámica: tasa de cambio {tasa} con muestreo efectivo de {hz}.",
+            f"• Estabilidad eléctrica (GPIO32): dispersión ADC de {ruido}. Estado de umbrales: {alerta}.",
+        ]
+        if motivo:
+            lineas.append(f"• Nota: respuesta generada por motor estadístico local ({motivo}).")
+        return "\n".join(lineas)
+
+    def _lab_llamar_gemini_sync(tm, prompt: str):
+        ai_mgr = getattr(tm, "ai_manager", None) if tm is not None else None
+        if ai_mgr is None:
+            return None, "AIManager no conectado"
+        gen_fn = getattr(ai_mgr, "generar_contenido", None)
+        if callable(gen_fn):
+            try:
+                sig = _dash_inspect.signature(gen_fn)
+                params = list(sig.parameters.keys())
+                if len(params) == 0:
+                    res = gen_fn()
+                elif "prompt" in params:
+                    res = gen_fn(prompt=prompt)
+                elif "contents" in params:
+                    res = gen_fn(contents=prompt)
+                elif "contenido" in params:
+                    res = gen_fn(contenido=prompt)
+                else:
+                    res = gen_fn(prompt)
+                if isinstance(res, str) and res.strip():
+                    return res.strip(), ""
+                if isinstance(res, dict):
+                    for k in ("texto", "respuesta", "text", "contenido"):
+                        if res.get(k):
+                            return str(res[k]).strip(), ""
+                txt_res = getattr(res, "text", None)
+                if txt_res and str(txt_res).strip():
+                    return str(txt_res).strip(), ""
+            except Exception as e:
+                err_primary = str(e)
+        else:
+            err_primary = "generar_contenido no disponible"
+
+        client = getattr(ai_mgr, "client", None)
+        modelo = getattr(ai_mgr, "modelo_principal", None) or getattr(ai_mgr, "modelo_alternativo", None) or "gemini-2.5-flash"
+        if client is not None and hasattr(client, "models"):
+            try:
+                resp = client.models.generate_content(model=modelo, contents=prompt)
+                txt_res = getattr(resp, "text", None)
+                if txt_res and str(txt_res).strip():
+                    return str(txt_res).strip(), ""
+            except Exception as e:
+                return None, str(e)[:120]
+        return None, err_primary[:120]
+
+    @app.post("/api/dashboard/analizar")
+    async def analizar_tendencia_dashboard(request: _DashRequest):
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        if payload.get("ping"):
+            return {"ok": True, "origen": "ping", "analisis": "Endpoint listo."}
+
+        st = payload.get("stats") or {}
+        if not st.get("n"):
+            return {
+                "ok": True,
+                "origen": "local",
+                "analisis": "Aún no hay muestras suficientes en la ventana activa para analizar la tendencia.",
+            }
+
+        etiquetas = payload.get("etiquetas") or []
+        muestras = payload.get("muestras_recientes") or []
+        prompt = (
+            "Eres Mayrin, asistente de instrumentación electrónica y metrología. "
+            "Analiza la siguiente ventana de mediciones del dashboard en vivo y entrega un diagnóstico técnico breve y claro en español.\n\n"
+            f"- Sensor: {payload.get('sensor') or 'Desconocido'} (ID: {payload.get('sensor_id') or 'N/A'})\n"
+            f"- Serie analizada: {payload.get('serie_activa') or 'N/A'}\n"
+            f"- Ventana temporal: {payload.get('ventana_texto') or 'N/A'}\n"
+            f"- Ecuación activa: {payload.get('ecuacion') or 'N/A'}\n"
+            f"- Estadísticas: N={st.get('n')}, Media={st.get('media_txt')}, Moda={st.get('moda_txt')}, "
+            f"Desv. estándar={st.get('std_txt')}, Mediana={st.get('mediana_txt')}, "
+            f"Mín={st.get('min_txt')}, Máx={st.get('max_txt')}, Rango={st.get('rango_txt')}, "
+            f"Tasa de cambio={st.get('tasa_txt')}\n"
+            f"- Salud de señal: Muestreo={st.get('hz_txt')}, Ruido ADC GPIO32={st.get('ruido_mv_txt')}\n"
+            f"- Estado de umbrales: {payload.get('alerta_estado') or 'Sin umbrales'}\n"
+            f"- Etiquetas del experimento: {etiquetas[-8:]}\n"
+            f"- Últimas muestras (hora, valor): {muestras[-12:]}\n\n"
+            "Instrucciones de formato: responde en máximo 4 viñetas breves (sin Markdown complejo ni tablas): "
+            "1) Comportamiento y tendencia, 2) Dispersión y ruido del ADC, 3) Interpretación física / anomalías (y relación con etiquetas o umbrales si existen), "
+            "4) Recomendación práctica breve."
+        )
+
+        try:
+            texto_ia, err_ia = await _dash_asyncio.wait_for(
+                _dash_asyncio.to_thread(_lab_llamar_gemini_sync, telegram_manager, prompt),
+                timeout=25.0,
+            )
+        except Exception as e:
+            texto_ia, err_ia = None, f"Tiempo de espera/error IA: {str(e)[:80]}"
+
+        if texto_ia:
+            return {"ok": True, "origen": "ia", "analisis": texto_ia}
+        return {
+            "ok": True,
+            "origen": "local",
+            "analisis": _lab_diagnostico_local(payload, err_ia or "IA no disponible"),
+        }
+    # MAYRIN_LAB_API_END
+
+    logger.info("Dashboard web de Mayrin montado en /dashboard (API: /api/dashboard/estado)")
 
 
 DASHBOARD_HTML = r"""<!DOCTYPE html>
@@ -1043,674 +1441,1219 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Mayrin — Panel de Instrumentación</title>
+  <title>Mayrin — Dashboard de Instrumentación IoT</title>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
-  <style>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" onerror="this.onerror=null;this.href='https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.11/katex.min.css';" />
+  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" onload="if(window.aplicarFormatoFormulasDOM){window.aplicarFormatoFormulasDOM();}" onerror="var s=document.createElement('script');s.src='https://cdnjs.cloudflare.com/ajax/libs/KaTeX/0.16.11/katex.min.js';s.onload=function(){if(window.aplicarFormatoFormulasDOM){window.aplicarFormatoFormulasDOM();}};document.head.appendChild(s);"></script>
+<style>
     :root {
       --bg: #0b1120;
-      --panel: #111827;
-      --panel-2: #172033;
-      --border: #243047;
-      --text: #e5e7eb;
-      --muted: #94a3b8;
+      --card: #111827;
+      --card-border: #1f2937;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
       --accent: #38bdf8;
       --accent-2: #a78bfa;
       --ok: #22c55e;
       --warn: #f59e0b;
       --err: #ef4444;
-      --radius: 14px;
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-      background: radial-gradient(circle at top right, #16223a 0%, var(--bg) 52%);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #172554 0%, var(--bg) 42%);
       color: var(--text);
       min-height: 100vh;
     }
-    .wrap { max-width: 1400px; margin: 0 auto; padding: 18px 20px 44px; }
-
-    /* Topbar */
-    .topbar {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 12px; padding: 14px 18px; background: rgba(17, 24, 39, 0.92);
-      border: 1px solid var(--border); border-radius: var(--radius);
-      backdrop-filter: blur(8px); margin-bottom: 16px;
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 16px 24px;
+      background: rgba(17, 24, 39, 0.88);
+      border-bottom: 1px solid var(--card-border);
+      backdrop-filter: blur(8px);
+      position: sticky;
+      top: 0;
+      z-index: 20;
     }
     .brand { display: flex; align-items: center; gap: 12px; }
-    .brand-icon {
-      width: 38px; height: 38px; border-radius: 10px;
-      background: linear-gradient(135deg, #0ea5e9, #6366f1);
-      display: grid; place-items: center; font-weight: 800; font-size: 18px; color: #fff;
-    }
-    .brand h1 { margin: 0; font-size: 18px; letter-spacing: 0.2px; }
-    .brand p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
-    .status-pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .brand h1 { margin: 0; font-size: 1.25rem; letter-spacing: 0.3px; }
+    .brand small { color: var(--muted); display: block; font-size: 0.78rem; }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .pill {
-      display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px;
-      border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border);
-      font-size: 12px; font-weight: 600; color: var(--text);
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 6px 11px; border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+      background: #1f2937; border: 1px solid #374151;
     }
-    .dot { width: 9px; height: 9px; border-radius: 50%; background: #64748b; }
-    .dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(34,197,94,0.65); }
-    .dot.warn { background: var(--warn); box-shadow: 0 0 8px rgba(245,158,11,0.7); animation: pulseDot 1.6s infinite; }
-    .dot.err { background: var(--err); box-shadow: 0 0 8px rgba(239,68,68,0.65); }
-    @keyframes pulseDot { 0%,100% { opacity: 1; } 50% { opacity: 0.4; } }
-
-    /* Toast lateral */
-    .toast-container {
-      position: fixed; top: 18px; right: 18px; z-index: 9999;
-      display: flex; flex-direction: column; gap: 10px; max-width: 340px; pointer-events: none;
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .dot.warn { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+    .dot.err { background: var(--err); box-shadow: 0 0 8px var(--err); }
+    select, button {
+      background: #1f2937; color: var(--text); border: 1px solid #374151;
+      border-radius: 8px; padding: 7px 12px; font-size: 0.82rem; cursor: pointer;
     }
-    .toast {
-      pointer-events: auto; background: rgba(15, 23, 42, 0.96);
-      border: 1px solid var(--border); border-left: 4px solid var(--accent);
-      border-radius: 12px; padding: 11px 13px 13px; box-shadow: 0 12px 30px rgba(0,0,0,0.45);
-      display: flex; flex-direction: column; gap: 4px; position: relative; overflow: hidden;
-      animation: toastIn 0.28s ease-out forwards;
-    }
-    .toast.ok { border-left-color: var(--ok); }
-    .toast.warn { border-left-color: var(--warn); }
-    .toast.err { border-left-color: var(--err); }
-    .toast.closing { animation: toastOut 0.28s ease-in forwards; }
-    .toast-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-    .toast-title { font-size: 13px; font-weight: 700; color: #f8fafc; }
-    .toast-close {
-      background: transparent; border: none; color: var(--muted); cursor: pointer;
-      font-size: 16px; line-height: 1; padding: 0 2px;
-    }
-    .toast-body { font-size: 12px; color: #cbd5e1; line-height: 1.35; }
-    .toast-bar {
-      position: absolute; bottom: 0; left: 0; height: 3px; width: 100%;
-      background: rgba(56, 189, 248, 0.65); transform-origin: left;
-      animation: toastBar 6.5s linear forwards;
-    }
-    .toast.ok .toast-bar { background: var(--ok); }
-    .toast.warn .toast-bar { background: var(--warn); }
-    .toast.err .toast-bar { background: var(--err); }
-    @keyframes toastIn { from { opacity: 0; transform: translateX(30px); } to { opacity: 1; transform: translateX(0); } }
-    @keyframes toastOut { from { opacity: 1; transform: translateX(0); } to { opacity: 0; transform: translateX(30px); } }
-    @keyframes toastBar { from { transform: scaleX(1); } to { transform: scaleX(0); } }
-
-    /* Grids & Cards */
-    .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px; }
-    .main-grid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; margin-bottom: 16px; }
-    .bottom-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; margin-top: 16px; }
-    @media (max-width: 1120px) {
-      .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .main-grid, .bottom-grid { grid-template-columns: 1fr; }
-    }
-    @media (max-width: 620px) { .kpi-grid { grid-template-columns: 1fr; } }
-
+    button:hover, select:hover { border-color: var(--accent); }
+    button.primary { background: #0284c7; border-color: #0369a1; font-weight: 600; }
+    main { max-width: 1320px; margin: 0 auto; padding: 20px; display: grid; gap: 18px; }
+    .grid-top { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
+    .grid-mid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+    .grid-bot { display: grid; grid-template-columns: 1.5fr 1fr; gap: 16px; }
+    @media (max-width: 960px) { .grid-mid, .grid-bot { grid-template-columns: 1fr; } }
     .card {
-      background: var(--panel); border: 1px solid var(--border);
-      border-radius: var(--radius); padding: 16px;
+      background: rgba(17, 24, 39, 0.92);
+      border: 1px solid var(--card-border);
+      border-radius: 14px;
+      padding: 16px 18px;
+      box-shadow: 0 6px 24px rgba(0,0,0,0.28);
     }
-    .card-head {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 10px; margin-bottom: 12px;
+    .card h2 {
+      margin: 0 0 10px 0; font-size: 0.92rem; text-transform: uppercase;
+      letter-spacing: 0.6px; color: var(--muted); display: flex;
+      justify-content: space-between; align-items: center;
     }
-    .card-title { margin: 0; font-size: 14px; font-weight: 700; color: #f8fafc; }
-    .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); font-weight: 700; }
-    .kpi-value { font-size: 26px; font-weight: 800; margin: 6px 0 4px; color: #fff; line-height: 1.15; }
-    .kpi-sub { font-size: 12px; color: var(--muted); line-height: 1.35; }
-
+    .kpi-val { font-size: 2rem; font-weight: 700; color: var(--accent); line-height: 1.15; }
+    .kpi-sub { margin-top: 6px; font-size: 0.82rem; color: var(--muted); }
+    .bar-wrap {
+      margin-top: 10px; background: #1f2937; height: 10px; border-radius: 999px;
+      position: relative; overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #a78bfa);
+      transition: width 0.35s ease;
+    }
+    .bar-ref {
+      position: absolute; top: 0; bottom: 0; left: 4.3%; width: 2px; background: var(--warn);
+    }
+    .chart-box { position: relative; height: 310px; }
+    .sensor-photo {
+      width: 100%; max-height: 210px; object-fit: cover; border-radius: 10px;
+      border: 1px solid #374151; margin-bottom: 10px; background: #0f172a;
+    }
+    .meta-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 7px; font-size: 0.86rem; }
+    .meta-list li { display: flex; justify-content: space-between; gap: 10px; border-bottom: 1px dashed #1f2937; padding-bottom: 5px; }
+    .meta-list span:first-child { color: var(--muted); }
+    code { background: #1e293b; padding: 2px 6px; border-radius: 5px; font-size: 0.82rem; color: #7dd3fc; }
+    .catalog { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+    .sensor-tile {
+      background: #0f172a; border: 1px solid #1f2937; border-radius: 11px;
+      padding: 12px; cursor: pointer; transition: transform 0.15s, border-color 0.15s;
+    }
+    .sensor-tile:hover { transform: translateY(-2px); border-color: var(--accent); }
+    .sensor-tile img {
+      width: 100%; height: 115px; object-fit: cover; border-radius: 8px; margin-bottom: 8px;
+    }
+    .sensor-tile .title { font-weight: 700; font-size: 0.95rem; }
+    .sensor-tile .sub { font-size: 0.78rem; color: var(--muted); margin-top: 3px; }
     .badge {
-      display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px;
-      border-radius: 999px; font-size: 11px; font-weight: 700;
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600;
     }
-    .badge.ok { background: rgba(34,197,94,0.16); color: #86efac; border: 1px solid rgba(34,197,94,0.35); }
-    .badge.warn { background: rgba(245,158,11,0.16); color: #fcd34d; border: 1px solid rgba(245,158,11,0.38); }
-    .badge.info { background: rgba(148,163,184,0.16); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.35); }
-    .badge.freeze { background: rgba(56,189,248,0.14); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.4); }
-
-    .progress-track { width: 100%; height: 7px; border-radius: 999px; background: #1e293b; overflow: hidden; margin-top: 8px; }
-    .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #a78bfa); transition: width 0.25s ease; }
-
-    /* Controls & Buttons */
-    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-    .btn {
-      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-      border-radius: 9px; padding: 6px 11px; font-size: 12px; font-weight: 600;
-      cursor: pointer; transition: all 0.15s ease; display: inline-flex; align-items: center; gap: 5px;
+    .badge.ok { background: rgba(34,197,94,0.18); color: #86efac; }
+    .badge.warn { background: rgba(245,158,11,0.18); color: #fde68a; }
+    .badge.err { background: rgba(239,68,68,0.18); color: #fca5a5; }
+    .badge.info { background: rgba(56,189,248,0.18); color: #7dd3fc; }
+    .events-list {
+      max-height: 330px; overflow-y: auto; display: grid; gap: 8px; font-size: 0.81rem;
     }
-    .btn:hover { border-color: var(--accent); color: #fff; }
-    .btn.active { background: rgba(56,189,248,0.18); border-color: var(--accent); color: #e0f2fe; }
-    .btn.primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
-    .btn.primary:hover { background: #0369a1; }
-    .btn.icon { padding: 5px 9px; min-width: 30px; justify-content: center; font-weight: 700; }
-    .btn.highlight { background: rgba(245,158,11,0.2); border-color: var(--warn); color: #fde68a; }
-
-    select, input[type="datetime-local"] {
-      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-      border-radius: 9px; padding: 6px 10px; font-size: 12px; outline: none;
+    .ev-row {
+      background: #0f172a; border: 1px solid #1f2937; border-radius: 8px; padding: 8px 10px;
     }
-    select:focus, input[type="datetime-local"]:focus { border-color: var(--accent); }
-
-    .freeze-banner {
-      display: none; align-items: center; justify-content: space-between; gap: 10px;
-      padding: 8px 12px; border-radius: 10px; margin-bottom: 10px;
-      background: rgba(56,189,248,0.1); border: 1px solid rgba(56,189,248,0.35);
-      color: #bae6fd; font-size: 12px;
-    }
-    .freeze-banner.show { display: flex; }
-
-    .chart-box { position: relative; height: 305px; width: 100%; }
-    .chart-box.hist { height: 290px; }
-    .chart-overlay-empty {
-      position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
-      color: var(--muted); font-size: 13px; background: rgba(11,17,32,0.55); border-radius: 10px;
-      text-align: center; padding: 16px;
-    }
-    .chart-overlay-empty.show { display: flex; }
-
-    /* Ficha técnica */
-    .foto-activo {
-      width: 100%; max-height: 155px; object-fit: cover; border-radius: 10px;
-      border: 1px solid var(--border); margin-bottom: 10px; display: none;
-    }
-    .meta-list { list-style: none; padding: 0; margin: 0; }
-    .meta-list li {
-      display: flex; justify-content: space-between; align-items: flex-start; gap: 10px;
-      padding: 7px 0; border-bottom: 1px dashed rgba(148,163,184,0.16); font-size: 12.5px;
-    }
-    .meta-list li:last-child { border-bottom: none; }
-    .meta-list li > span:first-child { color: var(--muted); flex-shrink: 0; }
-    .meta-list code {
-      background: #0f172a; padding: 2px 6px; border-radius: 6px; color: #bae6fd;
-      font-size: 11.5px; word-break: break-word; text-align: right;
-    }
-
-    /* Historial controls */
-    .hist-filters {
-      display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
-      padding: 10px 12px; background: rgba(23, 32, 51, 0.7);
-      border: 1px solid var(--border); border-radius: 11px; margin-bottom: 10px;
-    }
-    .hist-summary {
-      display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted);
-      margin: 6px 0 10px;
-    }
-    .hist-summary strong { color: #f8fafc; }
-
-    /* Catálogo y Eventos */
-    .catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(225px, 1fr)); gap: 10px; }
-    .sensor-card {
-      background: var(--panel-2); border: 1px solid var(--border); border-radius: 11px;
-      padding: 11px; cursor: pointer; transition: border-color 0.15s ease, transform 0.12s ease;
-    }
-    .sensor-card:hover { border-color: var(--accent); transform: translateY(-1px); }
-    .sensor-card img { width: 100%; height: 95px; object-fit: cover; border-radius: 8px; margin-bottom: 8px; }
-    .sensor-card h4 { margin: 0 0 4px; font-size: 13.5px; color: #f8fafc; }
-    .sensor-card .sub { font-size: 11.5px; color: var(--muted); margin-bottom: 6px; }
-    .event-list { max-height: 310px; overflow-y: auto; display: flex; flex-direction: column; gap: 7px; }
-    .event-item {
-      padding: 8px 10px; border-radius: 9px; background: var(--panel-2);
-      border: 1px solid var(--border); font-size: 12px;
-    }
-    .event-item .ev-top { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 3px; }
-    .event-item .ev-time { color: var(--muted); font-size: 11px; }
-    .empty { color: var(--muted); font-size: 12.5px; padding: 14px; text-align: center; }
-
-    /* Modal */
+    .ev-row time { color: var(--muted); font-size: 0.73rem; }
+    .tabs { display: flex; gap: 6px; }
+    .tabs button.active { background: #0284c7; border-color: #38bdf8; }
+    .empty { color: var(--muted); font-size: 0.85rem; text-align: center; padding: 18px; }
     .modal-bg {
-      position: fixed; inset: 0; background: rgba(2, 6, 23, 0.72);
-      display: none; align-items: center; justify-content: center; z-index: 9000; padding: 16px;
+      position: fixed; inset: 0; background: rgba(0,0,0,0.68); display: none;
+      align-items: center; justify-content: center; padding: 18px; z-index: 50;
     }
     .modal-bg.open { display: flex; }
-    .modal-box {
-      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
-      width: 100%; max-width: 560px; max-height: 88vh; overflow-y: auto; padding: 18px;
+    .modal {
+      background: #111827; border: 1px solid #374151; border-radius: 14px;
+      max-width: 680px; width: 100%; max-height: 88vh; overflow-y: auto; padding: 20px;
     }
+  
+    #modalFoto {
+      width: 100% !important;
+      height: auto !important;
+      max-height: 75vh !important;
+      object-fit: contain !important;
+      background: rgba(2, 6, 23, 0.78);
+      border-radius: 10px;
+      cursor: zoom-in;
+    }
+    #fotoActivo {
+      cursor: zoom-in;
+    }
+    .modal-box, .modal-content, .modal-card {
+      max-width: min(860px, 94vw) !important;
+    }
+    .meta-formula {
+      display: block !important;
+    }
+    .formula-math {
+      margin-top: 8px;
+      padding: 10px 14px;
+      background: rgba(15, 23, 42, 0.82);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 8px;
+      overflow-x: auto;
+      color: #f8fafc;
+      font-size: 1.02rem;
+    }
+    .formula-math .katex-display {
+      margin: 0.25em 0 !important;
+      text-align: left !important;
+    }
+    .formula-math .katex {
+      font-size: 1.05em;
+    }
+    #lightboxFoto {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.94);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 9999;
+      padding: 20px;
+      cursor: zoom-out;
+    }
+    #lightboxFoto.open {
+      display: flex;
+    }
+    #lightboxFoto img {
+      max-width: 96vw;
+      max-height: 94vh;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      border-radius: 10px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+    }
+
+  
+    .formula-line {
+      margin: 4px 0;
+    }
+    .formula-line + .formula-line {
+      border-top: 1px dashed rgba(148, 163, 184, 0.22);
+      padding-top: 6px;
+    }
+
+  
+    /* MAYRIN_LAB_CSS_START */
+    .lab-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin: 8px 0 10px;
+      padding: 7px 10px;
+      border-radius: 10px;
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+    }
+    .lab-toolbar-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .lab-toolbar label {
+      font-size: 0.78rem;
+      color: #9ca3af;
+    }
+    .lab-select, .lab-input {
+      background: #0f172a;
+      color: #e5e7eb;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 8px;
+      padding: 5px 9px;
+      font-size: 0.8rem;
+      outline: none;
+    }
+    .lab-select:focus, .lab-input:focus {
+      border-color: #38bdf8;
+    }
+    .lab-btn {
+      background: rgba(30, 41, 59, 0.9);
+      color: #e5e7eb;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 0.8rem;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .lab-btn:hover {
+      border-color: #38bdf8;
+      background: rgba(56, 189, 248, 0.14);
+    }
+    .lab-btn.active, .lab-btn.warn {
+      border-color: #f59e0b;
+      background: rgba(245, 158, 11, 0.18);
+      color: #fde68a;
+    }
+    .lab-btn.primary {
+      border-color: #38bdf8;
+      background: rgba(56, 189, 248, 0.2);
+      color: #e0f2fe;
+      font-weight: 600;
+    }
+    .lab-btn.ai {
+      border-color: #a78bfa;
+      background: linear-gradient(135deg, rgba(167, 139, 250, 0.22), rgba(56, 189, 248, 0.2));
+      color: #f3e8ff;
+      font-weight: 600;
+    }
+    .lab-btn:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
+    .lab-below-chart {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid rgba(148, 163, 184, 0.16);
+    }
+    .lab-card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .lab-card-title {
+      font-size: 0.94rem;
+      font-weight: 700;
+      color: #f1f5f9;
+      margin: 0;
+    }
+    .lab-context-pill {
+      font-size: 0.75rem;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-weight: 600;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: rgba(56, 189, 248, 0.14);
+      color: #bae6fd;
+    }
+    .lab-context-pill.volt {
+      border-color: rgba(167, 139, 250, 0.5);
+      background: rgba(167, 139, 250, 0.16);
+      color: #ddd6fe;
+    }
+    .lab-context-pill.paused {
+      border-color: rgba(245, 158, 11, 0.55);
+      background: rgba(245, 158, 11, 0.18);
+      color: #fde68a;
+    }
+    .lab-stats-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+    }
+    @media (max-width: 980px) {
+      .lab-stats-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+    .lab-stat-box {
+      background: rgba(30, 41, 59, 0.62);
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-radius: 9px;
+      padding: 8px 10px;
+      cursor: pointer;
+      transition: border-color 0.16s ease, background 0.16s ease, transform 0.14s ease, box-shadow 0.16s ease;
+      position: relative;
+      user-select: none;
+    }
+    .lab-stat-box:hover, .lab-stat-box:focus-visible {
+      border-color: rgba(56, 189, 248, 0.65);
+      background: rgba(30, 41, 59, 0.92);
+      transform: translateY(-1px);
+      box-shadow: 0 4px 14px rgba(14, 165, 233, 0.16);
+      outline: none;
+    }
+    .lab-stat-lbl {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 0.69rem;
+      color: #9ca3af;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .lab-stat-info-ic {
+      font-size: 0.78rem;
+      color: #64748b;
+      transition: color 0.15s ease;
+    }
+    .lab-stat-box:hover .lab-stat-info-ic {
+      color: #38bdf8;
+    }
+    .lab-stat-val {
+      font-size: 1.02rem;
+      font-weight: 700;
+      color: #f8fafc;
+      margin-top: 2px;
+      word-break: break-word;
+    }
+    .lab-stat-sub {
+      font-size: 0.71rem;
+      color: #94a3b8;
+      margin-top: 2px;
+    }
+    .lab-tools-row {
+      margin-top: 14px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 14px;
+    }
+    .lab-card {
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      border-radius: 14px;
+      padding: 14px 16px;
+    }
+    .lab-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 9px;
+    }
+    .lab-alert-badge {
+      display: inline-block;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      background: rgba(148, 163, 184, 0.16);
+      color: #cbd5e1;
+    }
+    .lab-alert-badge.ok {
+      background: rgba(16, 185, 129, 0.18);
+      color: #6ee7b7;
+    }
+    .lab-alert-badge.danger {
+      background: rgba(239, 68, 68, 0.24);
+      color: #fecaca;
+      border: 1px solid rgba(239, 68, 68, 0.6);
+    }
+    .lab-sound-lbl {
+      font-size: 0.78rem;
+      color: #cbd5e1;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      padding: 4px 8px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      transition: all 0.18s ease;
+    }
+    .lab-sound-lbl.ringing {
+      background: rgba(239, 68, 68, 0.25);
+      border-color: rgba(239, 68, 68, 0.75);
+      color: #fecaca;
+      font-weight: 700;
+      animation: labPulseAlarm 0.75s infinite alternate;
+    }
+    @keyframes labPulseAlarm {
+      from { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.55); }
+      to { box-shadow: 0 0 12px 2px rgba(239, 68, 68, 0.35); }
+    }
+    .lab-kpi-alert {
+      border-color: #ef4444 !important;
+      box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.35), 0 0 18px rgba(239, 68, 68, 0.25) !important;
+    }
+    .lab-chip {
+      font-size: 0.74rem;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      color: #bae6fd;
+      cursor: pointer;
+    }
+    .lab-chip:hover {
+      background: rgba(56, 189, 248, 0.25);
+    }
+    .lab-tags-list {
+      list-style: none;
+      margin: 8px 0 0;
+      padding: 0;
+      max-height: 140px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .lab-tags-list li {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.8rem;
+      padding: 6px 9px;
+      border-radius: 8px;
+      background: rgba(30, 41, 59, 0.55);
+      border: 1px solid rgba(148, 163, 184, 0.14);
+    }
+    .lab-ai-box {
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(167, 139, 250, 0.28);
+      border-radius: 10px;
+      padding: 12px;
+      font-size: 0.85rem;
+      line-height: 1.5;
+      color: #e2e8f0;
+      white-space: pre-line;
+      min-height: 120px;
+    }
+    .lab-ai-meta {
+      font-size: 0.74rem;
+      color: #94a3b8;
+      margin-top: 8px;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    /* Modal explicativo para bloques de estadistica descriptiva */
+    .lab-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.76);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 9999;
+    }
+    .lab-modal-backdrop.open {
+      display: flex;
+    }
+    .lab-modal-card {
+      width: 100%;
+      max-width: 560px;
+      max-height: 88vh;
+      overflow-y: auto;
+      background: #0f172a;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 16px;
+      padding: 18px 20px;
+      box-shadow: 0 22px 55px rgba(0, 0, 0, 0.6);
+      color: #e2e8f0;
+    }
+    .lab-modal-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+    }
+    .lab-modal-title {
+      margin: 0;
+      font-size: 1.08rem;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+    .lab-modal-ctx {
+      font-size: 0.76rem;
+      color: #94a3b8;
+      margin-top: 4px;
+    }
+    .lab-modal-close {
+      background: rgba(30, 41, 59, 0.9);
+      color: #cbd5e1;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-size: 1rem;
+      cursor: pointer;
+      line-height: 1.2;
+    }
+    .lab-modal-close:hover {
+      border-color: #38bdf8;
+      color: #fff;
+    }
+    .lab-modal-live {
+      background: linear-gradient(135deg, rgba(30, 41, 59, 0.92), rgba(15, 23, 42, 0.95));
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 12px;
+      padding: 12px 14px;
+      margin-bottom: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .lab-modal-live-val {
+      font-size: 1.45rem;
+      font-weight: 800;
+      color: #38bdf8;
+    }
+    .lab-modal-live-sub {
+      font-size: 0.82rem;
+      color: #cbd5e1;
+    }
+    .lab-modal-sec {
+      margin-bottom: 12px;
+    }
+    .lab-modal-sec h4 {
+      margin: 0 0 4px;
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: #7dd3fc;
+    }
+    .lab-modal-sec p {
+      margin: 0;
+      font-size: 0.86rem;
+      line-height: 1.5;
+      color: #cbd5e1;
+    }
+    .lab-modal-formula {
+      margin-top: 6px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: rgba(30, 41, 59, 0.65);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+      color: #e0f2fe;
+    }
+    /* MAYRIN_LAB_CSS_END */
   </style>
 </head>
 <body>
-  <div class="toast-container" id="toastContainer"></div>
+  <header>
+    <div class="brand">
+      <div>
+        <h1>✨ Mayrin — Dashboard en Tiempo Real</h1>
+        <small id="subtitulo">Instrumentación IoT · ESP32 + MQTT + IA</small>
+      </div>
+    </div>
+    <div class="controls">
+      <span class="pill"><span id="dotMqtt" class="dot"></span><span id="txtMqtt">MQTT</span></span>
+      <span class="pill"><span id="dotEsp" class="dot"></span><span id="txtEsp">ESP32</span></span>
+      <span class="pill"><span id="dotModo" class="dot"></span><span id="txtModo">En espera</span></span>
+      <select id="selIntervalo" title="Frecuencia de actualización">
+        <option value="1000">1 s</option>
+        <option value="2000" selected>2 s</option>
+        <option value="5000">5 s</option>
+        <option value="0">Pausar</option>
+      </select>
+      <button class="primary" onclick="exportarCSV()">⬇ Exportar CSV</button>
+    </div>
+  </header>
 
-  <div class="wrap">
-    <header class="topbar">
-      <div class="brand">
-        <div class="brand-icon">M</div>
-        <div>
-          <h1>Mayrin — Panel de Instrumentación</h1>
-          <p>Monitoreo físico en vivo, congelación por desconexión e historial por sesiones</p>
+  <main>
+    <section class="grid-top">
+      <div class="card">
+        <h2>Magnitud física <span id="badgeModo" class="badge info">—</span></h2>
+        <div class="kpi-val" id="kpiMagnitud">—</div>
+        <div class="kpi-sub" id="kpiMagnitudSub">Esperando lectura en vivo...</div>
+      </div>
+      <div class="card">
+        <h2>Señal eléctrica ADC <span id="kpiPin" class="badge info">GPIO32</span></h2>
+        <div class="kpi-val" id="kpiVoltaje">—</div>
+        <div class="kpi-sub" id="kpiVoltajeSub">Referencia desconectado: ~142 mV</div>
+        <div class="bar-wrap" title="Escala 0 a 3.3 V (marca amarilla = 142 mV pulldown)">
+          <div class="bar-ref"></div>
+          <div id="barVoltaje" class="bar-fill"></div>
         </div>
       </div>
-      <div class="status-pills">
-        <span class="pill"><span id="dotMqtt" class="dot"></span><span id="txtMqtt">MQTT ...</span></span>
-        <span class="pill"><span id="dotEsp" class="dot"></span><span id="txtEsp">ESP32 ...</span></span>
-        <span class="pill"><span id="dotEstadoSensor" class="dot"></span><span id="txtEstadoSensor">Sin sensor</span></span>
-        <span class="pill" id="relojVivo">--:--:--</span>
-      </div>
-    </header>
-
-    <section class="kpi-grid">
       <div class="card">
-        <div class="card-head" style="margin-bottom:4px;">
-          <span class="kpi-label">Magnitud Física</span>
-          <span id="badgeEstadoSensor" class="badge info">SIN SENSOR</span>
-        </div>
-        <div class="kpi-value" id="kpiMagnitud">—</div>
-        <div class="kpi-sub" id="kpiMagnitudSub">Esperando sensor confirmado en Telegram</div>
+        <h2>Sensor activo</h2>
+        <div class="kpi-val" style="font-size:1.45rem;" id="kpiSensor">—</div>
+        <div class="kpi-sub" id="kpiSensorSub">Sin unidad física confirmada</div>
       </div>
-
       <div class="card">
-        <div class="card-head" style="margin-bottom:4px;">
-          <span class="kpi-label">Señal Eléctrica ADC</span>
-          <span class="badge info" id="kpiPin">GPIO32</span>
-        </div>
-        <div class="kpi-value" id="kpiVoltaje">—</div>
-        <div class="kpi-sub" id="kpiVoltajeSub">Referencia desconectado ~142 mV</div>
-        <div class="progress-track"><div id="barVoltaje" class="progress-fill"></div></div>
-      </div>
-
-      <div class="card">
-        <div class="kpi-label">Sensor Activo (Sesión actual)</div>
-        <div class="kpi-value" id="kpiSensor" style="font-size:21px;">No asignado</div>
-        <div class="kpi-sub" id="kpiSensorSub">Al reiniciar arranca en No asignado hasta confirmar en Telegram</div>
-      </div>
-
-      <div class="card">
-        <div class="kpi-label">Último Sensor Conectado</div>
-        <div class="kpi-value" id="kpiUltimoSensor" style="font-size:20px;">Ninguno aún</div>
-        <div class="kpi-sub" id="kpiUltimoHora">Hora: —</div>
-        <div class="kpi-sub" id="kpiUltimoLectura" style="color:#bae6fd;margin-top:2px;">Última lectura válida: —</div>
+        <h2>Estadísticas de sesión</h2>
+        <div class="kpi-val" style="font-size:1.35rem;" id="kpiStats">—</div>
+        <div class="kpi-sub" id="kpiStatsSub">Muestras: 0</div>
       </div>
     </section>
 
-    <section class="main-grid">
+    <section class="grid-mid">
       <div class="card">
-        <div class="card-head">
-          <div>
-            <h2 class="card-title">Gráfica Principal en Tiempo Real</h2>
-            <span id="badgeZoomVivo" class="badge info" style="margin-top:4px;">En vivo · Auto-seguimiento</span>
-          </div>
-          <div class="toolbar">
-            <button id="btnSerieMag" class="btn active" onclick="cambiarSerieVivo('magnitud')">Magnitud física</button>
-            <button id="btnSerieVolt" class="btn" onclick="cambiarSerieVivo('voltaje')">Voltaje (V)</button>
-            <button class="btn icon" title="Acercar" onclick="zoomVivo(+1)">+</button>
-            <button class="btn icon" title="Alejar" onclick="zoomVivo(-1)">−</button>
-            <button class="btn icon" title="Desplazar atrás" onclick="panVivo(-1)">◀</button>
-            <button class="btn icon" title="Desplazar adelante" onclick="panVivo(+1)">▶</button>
-            <button id="btnZoomReset" class="btn" onclick="resetZoomVivo()">Restablecer / Seguir en vivo</button>
-            <button class="btn" onclick="exportarCsvVivo()">⬇ CSV</button>
-          </div>
-        </div>
-
-        <div id="bannerCongelado" class="freeze-banner">
-          <span>⏸ <strong>Gráfica congelada (sensor desconectado):</strong> tanto Magnitud física como Voltaje se mantienen en la última lectura válida; el voltaje de referencia (~142 mV) no entra en las curvas.</span>
-        </div>
-
+        <h2 style="flex-wrap:wrap;gap:8px;">
+          <span style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span>Evolución temporal</span>
+            <span id="badgeZoomVivo" class="badge info" style="font-size:0.72rem;">En vivo</span>
+          </span>
+          <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span class="tabs">
+              <button id="btnSerieMag" class="active" onclick="cambiarSerie('magnitud')">Magnitud física</button>
+              <button id="btnSerieVolt" onclick="cambiarSerie('voltaje')">Voltaje (V)</button>
+            </span>
+            <span class="zoom-bar" title="Zoom estable (Ctrl + rueda o botones · doble clic para restablecer)">
+              <button class="zoom-btn" onclick="zoomVivo(+1)" title="Acercar">+</button>
+              <button class="zoom-btn" onclick="zoomVivo(-1)" title="Alejar">−</button>
+              <button class="zoom-btn" onclick="panVivo(-1)" title="Desplazar atrás">◀</button>
+              <button class="zoom-btn" onclick="panVivo(+1)" title="Desplazar adelante">▶</button>
+              <button class="zoom-btn" onclick="resetZoomVivo()" title="Restablecer / Seguir en vivo">Restablecer / Seguir en vivo</button>
+            </span>
+          </span>
+        </h2>
         <div class="chart-box">
-          <canvas id="graficaViva"></canvas>
-          <div id="vivoEmpty" class="chart-overlay-empty">Sin lecturas en esta sesión. Conecta un sensor y confírmalo en Telegram para iniciar la gráfica.</div>
+          <canvas id="graficaVivo"></canvas>
         </div>
       </div>
 
       <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">Ficha Técnica del Sensor Activo</h2>
-        </div>
-        <img id="fotoActivo" class="foto-activo" alt="Foto del sensor activo" />
-        <ul id="metaActivo" class="meta-list"></ul>
+        <h2>Ficha del sensor activo</h2>
+        <img id="fotoActivo" class="sensor-photo" style="display:none;" alt="Foto del sensor activo" />
+        <ul class="meta-list" id="metaActivo"></ul>
       </div>
     </section>
 
-    <section class="card">
-      <div class="card-head">
-        <div>
-          <h2 class="card-title">Historial de Gráficas Pasadas</h2>
-          <span id="badgeZoomHist" class="badge info" style="margin-top:4px;">Vista completa del tramo</span>
+    <details id="secHistorialPasado" class="card hist-collapsible">
+      <summary>
+        <span style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <strong style="font-size:1.02rem;color:#f8fafc;">🕒 Historial de Gráficas Pasadas</strong>
+          <span class="badge info" id="badgeHistPasadoEstado">Clic para desplegar</span>
+        </span>
+        <span class="hist-chev">▼</span>
+      </summary>
+      <div class="hist-body">
+        <div class="hist-toolbar">
+          <span style="display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span id="badgeZoomHistPas" class="badge info" style="font-size:0.74rem;">Vista completa del tramo</span>
+          </span>
+          <span class="zoom-bar">
+            <button id="btnHistPasMag" class="zoom-btn active" onclick="histPasCambiarSerie('magnitud')">Magnitud física</button>
+            <button id="btnHistPasVolt" class="zoom-btn" onclick="histPasCambiarSerie('voltaje')">Voltaje (V)</button>
+            <button class="zoom-btn" onclick="histPasZoom(+1)" title="Acercar historial">+</button>
+            <button class="zoom-btn" onclick="histPasZoom(-1)" title="Alejar historial">−</button>
+            <button class="zoom-btn" onclick="histPasPan(-1)" title="Desplazar atrás">◀</button>
+            <button class="zoom-btn" onclick="histPasPan(+1)" title="Desplazar adelante">▶</button>
+            <button class="zoom-btn" onclick="histPasResetZoom()" title="Restablecer zoom">Restablecer</button>
+            <button class="zoom-btn active" onclick="histPasExportarCSV()">⬇ CSV del tramo</button>
+          </span>
         </div>
-        <div class="toolbar">
-          <button id="btnHistMag" class="btn active" onclick="cambiarSerieHist('magnitud')">Magnitud física</button>
-          <button id="btnHistVolt" class="btn" onclick="cambiarSerieHist('voltaje')">Voltaje (V)</button>
-          <button class="btn icon" title="Acercar historial" onclick="zoomHist(+1)">+</button>
-          <button class="btn icon" title="Alejar historial" onclick="zoomHist(-1)">−</button>
-          <button class="btn icon" title="Desplazar atrás" onclick="panHist(-1)">◀</button>
-          <button class="btn icon" title="Desplazar adelante" onclick="panHist(+1)">▶</button>
-          <button class="btn" onclick="resetZoomHist()">Restablecer</button>
-          <button class="btn primary" onclick="exportarCsvHistorial()">⬇ Exportar CSV del tramo</button>
+
+        <div class="hist-filters">
+          <label>Sensor:</label>
+          <select id="histPasSensorSelect" onchange="histPasCargar()"></select>
+
+          <button class="zoom-btn hist-rango-btn" data-rango="15m" onclick="histPasRango('15m')">15 min</button>
+          <button class="zoom-btn hist-rango-btn" data-rango="1h" onclick="histPasRango('1h')">1 h</button>
+          <button class="zoom-btn hist-rango-btn" data-rango="hoy" onclick="histPasRango('hoy')">Hoy</button>
+          <button class="zoom-btn hist-rango-btn active" data-rango="todo" onclick="histPasRango('todo')">Todo</button>
+
+          <label>Desde:</label>
+          <input id="histPasDesde" type="datetime-local" />
+          <label>Hasta:</label>
+          <input id="histPasHasta" type="datetime-local" />
+          <button class="zoom-btn" onclick="histPasAplicarFechas()">Aplicar</button>
+
+          <label>Sesión:</label>
+          <select id="histPasSesionSelect" onchange="histPasAplicarSesion()" style="max-width:340px;">
+            <option value="todas">Todas las sesiones del filtro</option>
+          </select>
+        </div>
+
+        <div id="histPasResumen" class="hist-summary-txt">Despliega y selecciona un sensor para consultar sesiones anteriores.</div>
+
+        <div class="hist-chart-wrap">
+          <canvas id="graficaHistPasado"></canvas>
+          <div id="histPasEmpty" class="hist-empty show">No hay lecturas en el rango seleccionado. Prueba cambiar a «Todo» o elegir otro sensor.</div>
         </div>
       </div>
+    </details>
 
-      <div class="hist-filters">
-        <label style="font-size:12px;color:var(--muted);">Sensor:</label>
-        <select id="histSensorSelect" onchange="cargarHistorial()"></select>
-
-        <button class="btn hist-rango active" data-rango="15m" onclick="seleccionarRangoRapido('15m')">15 min</button>
-        <button class="btn hist-rango" data-rango="1h" onclick="seleccionarRangoRapido('1h')">1 h</button>
-        <button class="btn hist-rango" data-rango="hoy" onclick="seleccionarRangoRapido('hoy')">Hoy</button>
-        <button class="btn hist-rango" data-rango="todo" onclick="seleccionarRangoRapido('todo')">Todo</button>
-
-        <label style="font-size:12px;color:var(--muted);">Desde:</label>
-        <input id="histDesde" type="datetime-local" />
-        <label style="font-size:12px;color:var(--muted);">Hasta:</label>
-        <input id="histHasta" type="datetime-local" />
-        <button class="btn" onclick="aplicarRangoFechas()">Aplicar fechas</button>
-
-        <label style="font-size:12px;color:var(--muted);">Sesión:</label>
-        <select id="histSesionSelect" onchange="aplicarFiltroSesion()" style="max-width:340px;">
-          <option value="todas">Todas las sesiones del filtro</option>
-        </select>
-      </div>
-
-      <div id="histResumen" class="hist-summary">Selecciona un sensor registrado para consultar sus sesiones anteriores.</div>
-
-      <div class="chart-box hist">
-        <canvas id="graficaHistorial"></canvas>
-        <div id="histEmpty" class="chart-overlay-empty show">No hay lecturas en el rango seleccionado. Prueba cambiar el filtro rápido (ej. «Todo») o seleccionar otro sensor.</div>
-      </div>
-    </section>
-
-    <section class="bottom-grid">
+    <section class="grid-bot">
       <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">Sensores Registrados en Memoria</h2>
-          <span class="badge info" id="countCatalogo">0</span>
+        <h2>Sensores guardados en memoria <span id="countCatalogo" class="badge info">0</span></h2>
+        <div class="catalog" id="catalogoSensores">
+          <div class="empty">Cargando catálogo...</div>
         </div>
-        <div id="catalogoSensores" class="catalog-grid"></div>
       </div>
 
       <div class="card">
-        <div class="card-head">
-          <h2 class="card-title">Eventos Recientes</h2>
+        <h2>Eventos recientes (MQTT / Hardware)</h2>
+        <div class="events-list" id="listaEventos">
+          <div class="empty">Sin eventos recientes.</div>
         </div>
-        <div id="listaEventos" class="event-list"></div>
       </div>
     </section>
-  </div>
+  </main>
 
-  <div id="modalSensor" class="modal-bg" onclick="if(event.target===this) cerrarModal()">
-    <div class="modal-box">
-      <div class="card-head">
-        <h3 id="modalTitulo" class="card-title">Detalle del sensor</h3>
-        <button class="btn" onclick="cerrarModal()">Cerrar</button>
+  <div class="modal-bg" id="modalSensor" onclick="if(event.target===this) cerrarModal()">
+    <div class="modal">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+        <h3 id="modalTitulo" style="margin:0;">Ficha técnica</h3>
+        <button onclick="cerrarModal()">✕ Cerrar</button>
       </div>
-      <img id="modalFoto" class="foto-activo" alt="Foto del sensor" />
-      <ul id="modalMeta" class="meta-list"></ul>
-      <div style="margin-top:12px;display:flex;justify-content:flex-end;">
-        <button id="btnVerEnHistorial" class="btn primary">Ver historial en el explorador</button>
+      <img id="modalFoto" class="sensor-photo" style="display:none;max-height:260px;" alt="Foto sensor" />
+      <ul class="meta-list" id="modalMeta"></ul>
+      <div style="margin-top:14px;height:210px;position:relative;" id="modalChartWrap">
+        <canvas id="graficaModal"></canvas>
       </div>
     </div>
   </div>
 
   <script>
-    let chartVivo = null;
-    let chartHist = null;
+    let modoSerie = 'magnitud';
     let ultimoEstado = null;
-    let serieVivo = 'magnitud';
-    let serieHist = 'magnitud';
-    let rangoHistActual = 'hoy';
+    let timerId = null;
+    let chartVivo = null;
+    let chartModal = null;
 
-    // Estado de zoom persistente (no se pierde al refrescar cada 2 s)
-    let datosVivosCompletos = [];
-    let metaVivoActual = { referencia: '', magnitud: 'Magnitud física', unidad_salida: '', pin: 'GPIO32' };
-    let zoomVivoState = { followLive: true, startIdx: 0, endIdx: 0 };
-
-    // Estado del explorador histórico
-    let histRespuesta = null;
-    let histPuntosFiltrados = [];
-    let zoomHistState = { zoomed: false, startIdx: 0, endIdx: 0 };
-    let historialInicialCargado = false;
-
-    // Detección de transiciones para Toast lateral
-    let prevEstadoUi = null;
-    let prevSensorConfirmadoId = '';
+    let offsetServidorMs = 0;
 
     function escHtml(v) {
       return String(v ?? '')
-        .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
+
+    /* MAYRIN_MATH_START */
+    const BS = String.fromCharCode(92);
+
+    function abrirLightbox(src) {
+      if (!src) return;
+      const lb = document.getElementById('lightboxFoto');
+      const img = document.getElementById('lightboxImg');
+      if (!lb || !img) return;
+      img.src = src;
+      lb.classList.add('open');
+    }
+
+    function cerrarLightbox() {
+      const lb = document.getElementById('lightboxFoto');
+      if (lb) lb.classList.remove('open');
+    }
+
+    function escaparHtmlMath(t) {
+      return String(t || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function quitarParensExternos(s) {
+      let res = s.trim();
+      while (res.startsWith('(') && res.endsWith(')')) {
+        let d = 0, envuelve = true;
+        for (let i = 0; i < res.length; i++) {
+          if (res[i] === '(') d++;
+          else if (res[i] === ')') d--;
+          if (d === 0 && i < res.length - 1) { envuelve = false; break; }
+        }
+        if (!envuelve) break;
+        res = res.slice(1, -1).trim();
+      }
+      return res;
+    }
+
+    function convertirFraccionesLatex(s) {
+      let out = s;
+      for (let iter = 0; iter < 12; iter++) {
+        const idx = out.indexOf('/');
+        if (idx === -1) break;
+
+        let lEnd = idx - 1;
+        while (lEnd >= 0 && out[lEnd] === ' ') lEnd--;
+        if (lEnd < 0) break;
+        let lStart = lEnd;
+        if (out[lEnd] === ')') {
+          let depth = 0;
+          for (let i = lEnd; i >= 0; i--) {
+            if (out[i] === ')') depth++;
+            else if (out[i] === '(') {
+              depth--;
+              if (depth === 0) { lStart = i; break; }
+            }
+          }
+          while (lStart > 0 && /[A-Za-z0-9_{}]/.test(out[lStart - 1])) lStart--;
+          if (lStart > 0 && out[lStart - 1] === BS) lStart--;
+        } else {
+          let brace = (out[lEnd] === '}' ? 1 : 0);
+          while (lStart > 0) {
+            const prev = out[lStart - 1];
+            if (prev === '}') brace++;
+            else if (prev === '{') brace = Math.max(0, brace - 1);
+            if (brace === 0 && !/[A-Za-z0-9_.{}^]/.test(prev) && prev !== BS) break;
+            lStart--;
+          }
+        }
+
+        let rStart = idx + 1;
+        while (rStart < out.length && out[rStart] === ' ') rStart++;
+        if (rStart >= out.length) break;
+        let rEnd = rStart;
+        if (out[rStart] === '(') {
+          let depth = 0;
+          for (let i = rStart; i < out.length; i++) {
+            if (out[i] === '(') depth++;
+            else if (out[i] === ')') {
+              depth--;
+              if (depth === 0) { rEnd = i; break; }
+            }
+          }
+          if (rEnd + 1 < out.length && out[rEnd + 1] === '^') {
+            rEnd++;
+            if (rEnd + 1 < out.length && out[rEnd + 1] === '{') {
+              let bd = 0;
+              for (let i = rEnd + 1; i < out.length; i++) {
+                if (out[i] === '{') bd++;
+                else if (out[i] === '}') { bd--; if (bd === 0) { rEnd = i; break; } }
+              }
+            }
+          }
+        } else {
+          let brace = (out[rStart] === '{' ? 1 : 0);
+          while (rEnd + 1 < out.length) {
+            const nxt = out[rEnd + 1];
+            if (nxt === '{') brace++;
+            else if (nxt === '}') brace = Math.max(0, brace - 1);
+            if (brace === 0 && !/[A-Za-z0-9_.{}^]/.test(nxt) && nxt !== BS) break;
+            rEnd++;
+          }
+        }
+
+        const num = quitarParensExternos(out.slice(lStart, lEnd + 1));
+        const den = quitarParensExternos(out.slice(rStart, rEnd + 1));
+        if (!num || !den) break;
+        out = out.slice(0, lStart) + BS + 'frac{' + num + '}{' + den + '}' + out.slice(rEnd + 1);
+      }
+      return out;
+    }
+
+    function textoALatexLinea(expr) {
+      let s = String(expr || '').trim();
+      s = s.replace(/[*][*]/g, '^');
+      s = s.replace(/([0-9]+(?:[.][0-9]+)?)[eE]([+-]?)([0-9]+)/g, function(_, m, sig, exp) {
+        return m + ' ' + BS + 'times 10^{' + (sig === '-' ? '-' : '') + parseInt(exp, 10) + '}';
+      });
+      s = s.replace(new RegExp(BS + '^[(]([^()]+)[)]', 'g'), '^{$1}');
+      s = s.replace(new RegExp(BS + '^([+-]?[A-Za-z0-9.]+)', 'g'), '^{$1}');
+      s = s.replace(/([A-Za-z])_([A-Za-z0-9]+)/g, function(_, base, sub) {
+        return base + '_{' + (/^[A-Za-z]{2,}$/.test(sub) ? BS + 'text{' + sub + '}' : sub) + '}';
+      });
+      s = s.replace(/[(]°C[)]/g, '({}^{' + BS + 'circ}' + BS + 'text{C})');
+      s = s.replace(/[(]K[)]/g, '(' + BS + 'text{K})');
+      s = s.replace(/°C/g, '{}^{' + BS + 'circ}' + BS + 'text{C}');
+      s = s.replace(/°/g, '{}^{' + BS + 'circ}');
+      s = s.replace(/±/g, ' ' + BS + 'pm ');
+      s = s.replace(/<=/g, ' ' + BS + 'le ').replace(/>=/g, ' ' + BS + 'ge ');
+      s = s.replace(/->[ ]*([^=/*^;]+)/g, function(_, rhs) {
+        const t = rhs.trim();
+        if (/[A-Za-z]{3,}/.test(t)) {
+          return ' ' + BS + 'rightarrow ' + BS + 'text{' + t + '}';
+        }
+        return ' ' + BS + 'rightarrow ' + t;
+      });
+      s = s.replace(/->/g, ' ' + BS + 'rightarrow ');
+      s = s.replace(/Beta|beta/g, BS + 'beta');
+      s = s.replace(/Omega|Ohm/g, BS + 'Omega');
+      s = s.replace(/(^|[^A-Za-z])ln[(]/g, '$1' + BS + 'ln(');
+      s = s.replace(/(^|[^A-Za-z])log10[(]/g, '$1' + BS + 'log_{10}(');
+      s = s.replace(/(^|[^A-Za-z])log[(]/g, '$1' + BS + 'log(');
+      s = s.replace(/(^|[^A-Za-z])exp[(]/g, '$1' + BS + 'exp(');
+      s = s.replace(/[*]/g, ' ' + BS + 'cdot ').replace(/·/g, ' ' + BS + 'cdot ');
+      s = convertirFraccionesLatex(s);
+      return s;
+    }
+
+    function renderFormulaMath(texto) {
+      const raw = String(texto || '').trim();
+      if (!raw || raw === '—' || raw === '-') {
+        return '<code>—</code>';
+      }
+      const pareceEcuacion = /[=/*^·]|ln[(]|exp[(]|log[(]/i.test(raw);
+      if (!pareceEcuacion) {
+        return '<code>' + escaparHtmlMath(raw) + '</code>';
+      }
+      const partes = raw.split(';').map(function(p) { return p.trim(); }).filter(Boolean);
+      if (typeof katex !== 'undefined' && typeof katex.renderToString === 'function') {
+        try {
+          const bloques = partes.map(function(p) {
+            const latex = textoALatexLinea(p);
+            return '<div class="formula-line">' + katex.renderToString(latex, { throwOnError: false, displayMode: true }) + '</div>';
+          }).join('');
+          return '<div class="formula-math" title="' + escaparHtmlMath(raw) + '">' + bloques + '</div>';
+        } catch (err) {}
+      }
+      const fb = partes.map(function(p) {
+        const lin = escaparHtmlMath(p)
+          .replace(/([0-9]+(?:[.][0-9]+)?)[eE]([+-]?)([0-9]+)/g, function(_, m, sig, exp) {
+            return m + ' × 10<sup>' + (sig === '-' ? '-' : '') + parseInt(exp, 10) + '</sup>';
+          })
+          .replace(new RegExp(BS + '^([+-]?[A-Za-z0-9.]+)', 'g'), '<sup>$1</sup>')
+          .replace(/([A-Za-z])_([A-Za-z0-9]+)/g, '$1<sub>$2</sub>')
+          .replace(/[*]/g, ' · ');
+        return '<div class="formula-line">' + lin + '</div>';
+      }).join('');
+      return '<div class="formula-math" title="' + escaparHtmlMath(raw) + '">' + fb + '</div>';
+    }
+
+    let _mayrinMathBusy = false;
+
+    function aplicarFormatoFormulasDOM() {
+      if (_mayrinMathBusy) return;
+      _mayrinMathBusy = true;
+      try {
+        const katexListo = (typeof katex !== 'undefined' && typeof katex.renderToString === 'function');
+        const modo = katexListo ? 'katex' : 'html';
+        ['metaActivo', 'modalMeta'].forEach(function(id) {
+          const ul = document.getElementById(id);
+          if (!ul) return;
+          Array.from(ul.querySelectorAll('li')).forEach(function(li) {
+            const primer = li.firstElementChild;
+            if (!primer) return;
+            const etiqueta = (primer.textContent || '').trim();
+            if (!/(ecuaci|f.rmula)/i.test(etiqueta) || /tipo/i.test(etiqueta)) return;
+
+            let raw = li.getAttribute('data-raw-formula');
+            if (!raw) {
+              const valEl = li.children[1];
+              if (!valEl) return;
+              raw = (valEl.getAttribute('title') || valEl.textContent || '').trim();
+              if (!raw || raw === '—' || raw === '-') return;
+              li.setAttribute('data-raw-formula', raw);
+            }
+            const firma = modo + ':' + raw;
+            if (li.getAttribute('data-math-sig') === firma) return;
+
+            li.classList.add('meta-formula');
+            while (li.children.length > 1) {
+              li.removeChild(li.lastElementChild);
+            }
+            const cont = document.createElement('div');
+            cont.innerHTML = renderFormulaMath(raw);
+            if (cont.firstElementChild) {
+              li.appendChild(cont.firstElementChild);
+            }
+            li.setAttribute('data-math-sig', firma);
+          });
+        });
+      } finally {
+        _mayrinMathBusy = false;
+      }
+    }
+    window.aplicarFormatoFormulasDOM = aplicarFormatoFormulasDOM;
+    /* MAYRIN_MATH_END */
     function fmtHora(iso) {
       if (!iso) return '—';
       const d = new Date(iso);
-      if (Number.isNaN(d.getTime())) return String(iso);
-      return d.toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true });
+      if (isNaN(d.getTime())) return String(iso).slice(-8);
+      try {
+        return d.toLocaleTimeString('en-US', {
+          hour: 'numeric',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: true,
+          timeZone: 'America/Bogota'
+        });
+      } catch (e) {
+        return d.toLocaleTimeString('en-US', {
+          hour: 'numeric',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: true
+        });
+      }
     }
 
-    function fmtFechaHora(iso) {
-      if (!iso) return '—';
-      const d = new Date(iso);
-      if (Number.isNaN(d.getTime())) return String(iso);
-      return d.toLocaleString('es-CO', {
-        day: '2-digit', month: 'short', hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true
-      });
-    }
-
-    function fmtDuracion(seg) {
-      const s = Math.max(0, Math.round(seg || 0));
-      if (s < 60) return `${s} s`;
-      const m = Math.floor(s / 60);
-      const r = s % 60;
-      if (m < 60) return `${m} min ${r} s`;
-      const h = Math.floor(m / 60);
-      return `${h} h ${m % 60} min`;
-    }
-
-    function actualizarReloj() {
-      document.getElementById('relojVivo').textContent = new Date().toLocaleTimeString('es-CO', {
-        hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true
-      });
-    }
-
-    // Notificación emergente lateral con autocierre tras 6.5 s (Req 5)
-    function mostrarToast(titulo, mensaje, tipo = 'info', duracionMs = 6500) {
-      const cont = document.getElementById('toastContainer');
-      const el = document.createElement('div');
-      el.className = `toast ${tipo}`;
-      el.innerHTML = `
-        <div class="toast-head">
-          <span class="toast-title">${escHtml(titulo)}</span>
-          <button class="toast-close" aria-label="Cerrar">&times;</button>
-        </div>
-        <div class="toast-body">${escHtml(mensaje)}</div>
-        <div class="toast-bar" style="animation-duration:${duracionMs}ms;"></div>
-      `;
-      const cerrar = () => {
-        if (el.classList.contains('closing')) return;
-        el.classList.add('closing');
-        setTimeout(() => el.remove(), 290);
+    function iniciarRelojSincronizado() {
+      const txtMqtt = document.getElementById('txtMqtt');
+      const pillRef = txtMqtt ? txtMqtt.parentElement : null;
+      const contenedor = pillRef ? pillRef.parentElement : null;
+      if (contenedor && !document.getElementById('txtReloj')) {
+        const pill = document.createElement(pillRef.tagName || 'div');
+        pill.className = pillRef.className || '';
+        pill.id = 'pillReloj';
+        pill.innerHTML = '<span class="dot ok" style="background:#38bdf8;"></span><span id="txtReloj">Hora: —</span>';
+        contenedor.appendChild(pill);
+      }
+      const tick = () => {
+        const el = document.getElementById('txtReloj');
+        if (!el) return;
+        const ahoraSync = new Date(Date.now() + offsetServidorMs);
+        el.textContent = `Hora: ${fmtHora(ahoraSync.toISOString())}`;
       };
-      el.querySelector('.toast-close').onclick = cerrar;
-      cont.appendChild(el);
-      setTimeout(cerrar, duracionMs);
+      tick();
+      setInterval(tick, 1000);
     }
 
-    function crearChartBase(canvasId, color) {
-      if (typeof Chart === 'undefined') return null;
-      const ctx = document.getElementById(canvasId).getContext('2d');
-      return new Chart(ctx, {
+    function cambiarSerie(nueva) {
+      modoSerie = nueva;
+      document.getElementById('btnSerieMag').classList.toggle('active', nueva === 'magnitud');
+      document.getElementById('btnSerieVolt').classList.toggle('active', nueva === 'voltaje');
+      if (ultimoEstado) renderGrafica(ultimoEstado.sensor_activo);
+    }
+
+    function initChart() {
+      if (typeof Chart === 'undefined') return;
+      const ctx = document.getElementById('graficaVivo').getContext('2d');
+      chartVivo = new Chart(ctx, {
         type: 'line',
-        data: {
-          labels: [],
-          datasets: [{
-            label: '',
-            data: [],
-            borderColor: color,
-            backgroundColor: 'rgba(56,189,248,0.14)',
-            borderWidth: 2,
-            fill: true,
-            tension: 0.22,
-            pointRadius: 2,
-            pointHoverRadius: 5,
-            spanGaps: true,
-          }]
-        },
+        data: { labels: [], datasets: [{ label: 'Lectura', data: [], borderColor: '#38bdf8', backgroundColor: 'rgba(56,189,248,0.14)', fill: true, tension: 0.25, pointRadius: 2.5 }] },
         options: {
-          responsive: true,
-          maintainAspectRatio: false,
-          animation: false,
-          interaction: { mode: 'index', intersect: false },
-          plugins: {
-            legend: { display: false },
-            tooltip: {
-              backgroundColor: 'rgba(15, 23, 42, 0.94)',
-              borderColor: '#334155',
-              borderWidth: 1,
-            }
-          },
+          responsive: true, maintainAspectRatio: false, animation: false,
+          plugins: { legend: { labels: { color: '#e5e7eb' } } },
           scales: {
             x: {
-              ticks: { color: '#94a3b8', maxTicksLimit: 9, font: { size: 11 } },
-              grid: { color: 'rgba(148,163,184,0.08)' },
-              title: { display: true, text: 'Hora (AM / PM)', color: '#94a3b8', font: { size: 11 } }
+              title: { display: true, text: 'Hora (AM / PM)', color: '#cbd5e1', font: { size: 12, weight: '600' }, padding: { top: 6 } },
+              ticks: { color: '#9ca3af', maxTicksLimit: 8 },
+              grid: { color: 'rgba(255,255,255,0.06)' }
             },
             y: {
-              ticks: { color: '#94a3b8', font: { size: 11 } },
-              grid: { color: 'rgba(148,163,184,0.10)' },
-              title: { display: true, text: 'Valor', color: '#cbd5e1', font: { size: 12, weight: '600' } }
+              title: { display: true, text: 'Magnitud física', color: '#cbd5e1', font: { size: 12, weight: '600' }, padding: { bottom: 6 } },
+              ticks: { color: '#9ca3af' },
+              grid: { color: 'rgba(255,255,255,0.08)' }
             }
           }
         }
       });
     }
 
-    function pintarVentanaChart(chart, puntos, modoSerie, meta, startIdx, endIdx, mostrarFecha) {
-      if (!chart) return;
-      const n = puntos.length;
-      if (n === 0) {
-        chart.data.labels = [];
-        chart.data.datasets[0].data = [];
-        chart.update('none');
-        return;
-      }
-      const s = Math.max(0, Math.min(startIdx, n - 1));
-      const e = Math.max(s, Math.min(endIdx, n - 1));
-      const slice = puntos.slice(s, e + 1);
+    window._vivoZoom = { activo: false, startMs: null, endMs: null };
+    window._vivoUltimoSa = null;
+    window._serieAntesDesconexion = null;
 
-      const tieneMag = slice.some(p => p.convertido_num !== null && p.convertido_num !== undefined);
-      const usarMag = (modoSerie === 'magnitud') && tieneMag;
-
-      const labels = slice.map(p => mostrarFecha ? fmtFechaHora(p.fecha) : fmtHora(p.fecha));
-      const valores = slice.map(p => usarMag ? p.convertido_num : p.voltaje_v);
-
-      const tituloY = usarMag
-        ? `${meta.magnitud || 'Magnitud física'}${meta.unidad_salida ? ' (' + meta.unidad_salida + ')' : ''}`
-        : `Voltaje ADC ${meta.pin || 'GPIO32'} (V)`;
-
-      const ds = chart.data.datasets[0];
-      ds.label = tituloY;
-      ds.data = valores;
-      ds.borderColor = usarMag ? '#38bdf8' : '#a78bfa';
-      ds.backgroundColor = usarMag ? 'rgba(56,189,248,0.14)' : 'rgba(167,139,250,0.15)';
-      ds.pointRadius = slice.length > 90 ? 0 : 2.2;
-
-      chart.data.labels = labels;
-      chart.options.scales.y.title.text = tituloY;
-      chart.update('none');
+    function _parseMsDash(iso) {
+      if (!iso) return NaN;
+      const ms = new Date(iso).getTime();
+      return isNaN(ms) ? NaN : ms;
     }
 
-    // ---- Controles de Zoom Gráfica Viva (Req 4) ----
-    function actualizarBadgeZoomVivo() {
-      const badge = document.getElementById('badgeZoomVivo');
-      const btnReset = document.getElementById('btnZoomReset');
-      const n = datosVivosCompletos.length;
-      if (zoomVivoState.followLive || n <= 1) {
-        badge.className = 'badge info';
-        badge.textContent = ultimoEstado && ultimoEstado.sensor_activo && ultimoEstado.sensor_activo.grafica_congelada
-          ? 'Congelada · Vista completa'
-          : 'En vivo · Auto-seguimiento';
-        btnReset.classList.remove('highlight');
-      } else {
-        const win = Math.max(1, zoomVivoState.endIdx - zoomVivoState.startIdx + 1);
-        const factor = (n / win).toFixed(1);
-        badge.className = 'badge warn';
-        badge.textContent = `Zoom ${factor}x · Ventana fija (${win}/${n} pts)`;
-        btnReset.classList.add('highlight');
-      }
-    }
-
-    function zoomVivo(dir) {
-      const n = datosVivosCompletos.length;
-      if (n < 4) return;
-      if (zoomVivoState.followLive) {
-        zoomVivoState.startIdx = 0;
-        zoomVivoState.endIdx = n - 1;
-      }
-      const curWin = zoomVivoState.endIdx - zoomVivoState.startIdx + 1;
-      const center = Math.floor((zoomVivoState.startIdx + zoomVivoState.endIdx) / 2);
-      const nuevoWin = dir > 0
-        ? Math.max(5, Math.floor(curWin * 0.65))
-        : Math.min(n, Math.ceil(curWin * 1.5));
-
-      let s = Math.max(0, center - Math.floor(nuevoWin / 2));
-      let e = s + nuevoWin - 1;
-      if (e >= n) { e = n - 1; s = Math.max(0, e - nuevoWin + 1); }
-
-      zoomVivoState.followLive = false;
-      zoomVivoState.startIdx = s;
-      zoomVivoState.endIdx = e;
-      actualizarBadgeZoomVivo();
-      pintarVentanaChart(chartVivo, datosVivosCompletos, serieVivo, metaVivoActual, s, e, false);
-    }
-
-    function panVivo(dir) {
-      const n = datosVivosCompletos.length;
-      if (n < 4 || zoomVivoState.followLive) return;
-      const win = zoomVivoState.endIdx - zoomVivoState.startIdx + 1;
-      const paso = Math.max(2, Math.floor(win * 0.25)) * dir;
-      let s = zoomVivoState.startIdx + paso;
-      let e = zoomVivoState.endIdx + paso;
-      if (s < 0) { s = 0; e = Math.min(n - 1, win - 1); }
-      if (e >= n) { e = n - 1; s = Math.max(0, e - win + 1); }
-      zoomVivoState.startIdx = s;
-      zoomVivoState.endIdx = e;
-      actualizarBadgeZoomVivo();
-      pintarVentanaChart(chartVivo, datosVivosCompletos, serieVivo, metaVivoActual, s, e, false);
-    }
-
-    function resetZoomVivo() {
-      zoomVivoState.followLive = true;
-      zoomVivoState.startIdx = 0;
-      zoomVivoState.endIdx = Math.max(0, datosVivosCompletos.length - 1);
-      actualizarBadgeZoomVivo();
-      pintarVentanaChart(chartVivo, datosVivosCompletos, serieVivo, metaVivoActual, 0, zoomVivoState.endIdx, false);
-    }
-
-    function cambiarSerieVivo(nueva) {
-      serieVivo = nueva;
-      document.getElementById('btnSerieMag').classList.toggle('active', nueva === 'magnitud');
-      document.getElementById('btnSerieVolt').classList.toggle('active', nueva === 'voltaje');
-      const s = zoomVivoState.followLive ? 0 : zoomVivoState.startIdx;
-      const e = zoomVivoState.followLive ? Math.max(0, datosVivosCompletos.length - 1) : zoomVivoState.endIdx;
-      pintarVentanaChart(chartVivo, datosVivosCompletos, serieVivo, metaVivoActual, s, e, false);
-    }
-
-    // ---- Render Principal ----
-    function procesarNotificacionesTransicion(sa) {
-      const estadoActual = sa.estado_ui || 'sin_sensor';
-      const sidActual = sa.sensor_id || '';
-      if (prevEstadoUi === null) {
-        prevEstadoUi = estadoActual;
-        prevSensorConfirmadoId = sidActual;
-        return;
-      }
-      if (estadoActual !== prevEstadoUi) {
-        if (estadoActual === 'senal_sin_identificar') {
-          mostrarToast('Sensor conectado', `Señal detectada en ${sa.pin || 'GPIO32'}. Confirma el modelo en Telegram.`, 'warn');
-        } else if (estadoActual === 'sensor_confirmado') {
-          mostrarToast('Sensor confirmado', `${sa.referencia} (${sa.sensor_id}) activo en tiempo real.`, 'ok');
-        } else if (estadoActual === 'sin_sensor' && (prevEstadoUi === 'sensor_confirmado' || prevEstadoUi === 'senal_sin_identificar')) {
-          mostrarToast('Sensor desconectado', 'Ambas curvas quedaron congeladas en la última lectura válida.', 'err');
+    function _aplicarEstadoPestanasDesconexion(sa) {
+      const desconectado = !!(sa && (sa.presencia_fisica === false || sa.conectado === false || sa.grafica_congelada === true));
+      const sinConfirmar = !!(sa && sa.confirmado_en_sesion === false);
+      const ocultarMagnitud = desconectado || sinConfirmar;
+      const btnMag = document.getElementById('btnSerieMag');
+      const btnVolt = document.getElementById('btnSerieVolt');
+      if (ocultarMagnitud) {
+        if (modoSerie === 'magnitud') {
+          window._serieAntesDesconexion = 'magnitud';
+          modoSerie = 'voltaje';
         }
-      } else if (estadoActual === 'sensor_confirmado' && sidActual && prevSensorConfirmadoId && sidActual !== prevSensorConfirmadoId) {
-        mostrarToast('Cambio de sensor', `Nuevo sensor activo: ${sa.referencia} (${sidActual}).`, 'ok');
+        if (btnMag) {
+          btnMag.style.display = 'none';
+          btnMag.disabled = true;
+          btnMag.classList.remove('active');
+        }
+        if (btnVolt) {
+          btnVolt.classList.add('active');
+        }
+      } else {
+        if (btnMag) {
+          btnMag.style.display = '';
+          btnMag.disabled = false;
+        }
+        if (window._serieAntesDesconexion === 'magnitud') {
+          modoSerie = 'magnitud';
+          window._serieAntesDesconexion = null;
+        }
+        if (btnMag) btnMag.classList.toggle('active', modoSerie === 'magnitud');
+        if (btnVolt) btnVolt.classList.toggle('active', modoSerie === 'voltaje');
       }
-      prevEstadoUi = estadoActual;
-      prevSensorConfirmadoId = sidActual;
+      return desconectado;
+    }
+
+    function renderGrafica(sa) {
+      if (!chartVivo) return;
+      sa = sa || {};
+      window._vivoUltimoSa = sa;
+      const desconectado = _aplicarEstadoPestanasDesconexion(sa);
+
+      const histFull = sa.historial || [];
+      let hist = histFull;
+
+      if (window._vivoZoom && window._vivoZoom.activo && histFull.length > 2) {
+        const sMs = window._vivoZoom.startMs;
+        const eMs = window._vivoZoom.endMs;
+        const sub = histFull.filter(p => {
+          const t = _parseMsDash(p.fecha);
+          return !isNaN(t) && t >= sMs && t <= eMs;
+        });
+        if (sub.length >= 2) {
+          hist = sub;
+        }
+      }
+
+      const tieneNumConv = !desconectado && hist.some(p => p.convertido_num !== null && p.convertido_num !== undefined);
+      const usarMag = (!desconectado && modoSerie === 'magnitud' && tieneNumConv);
+
+      const labels = hist.map(p => fmtHora(p.fecha));
+      const valores = hist.map(p => usarMag ? p.convertido_num : p.voltaje_v);
+      const etiqueta = usarMag
+        ? `${sa.magnitud || 'Magnitud'} (${sa.unidad_salida || ''})`
+        : 'Voltaje ADC GPIO32 (V)';
+
+      chartVivo.data.labels = labels;
+      chartVivo.data.datasets[0].label = etiqueta;
+      chartVivo.data.datasets[0].data = valores;
+      chartVivo.data.datasets[0].borderColor = desconectado ? '#f59e0b' : (usarMag ? '#38bdf8' : '#a78bfa');
+      chartVivo.data.datasets[0].backgroundColor = desconectado ? 'rgba(245,158,11,0.14)' : (usarMag ? 'rgba(56,189,248,0.14)' : 'rgba(167,139,250,0.14)');
+      chartVivo.options.scales.y.title.text = etiqueta;
+      chartVivo.options.scales.x.title.text = 'Hora (AM / PM)';
+      chartVivo.update();
+
+      const badgeZ = document.getElementById('badgeZoomVivo');
+      if (badgeZ) {
+        if (desconectado) {
+          badgeZ.className = 'badge warn';
+          badgeZ.textContent = window._vivoZoom.activo
+            ? `⏸ Congelada (Desconectado) · Zoom (${hist.length}/${histFull.length})`
+            : '⏸ Congelada · Sensor desconectado';
+        } else if (window._vivoZoom.activo) {
+          badgeZ.className = 'badge ok';
+          badgeZ.textContent = `🔍 Zoom (${hist.length}/${histFull.length} pts)`;
+        } else {
+          badgeZ.className = 'badge info';
+          badgeZ.textContent = sa.estado_deteccion || 'En vivo';
+        }
+      }
+
+      const validos = valores.filter(v => typeof v === 'number' && isFinite(v));
+      if (validos.length) {
+        const min = Math.min(...validos);
+        const max = Math.max(...validos);
+        const avg = validos.reduce((a, b) => a + b, 0) / validos.length;
+        const uni = usarMag ? (sa.unidad_salida || '') : 'V';
+        document.getElementById('kpiStats').textContent = `${avg.toFixed(2)} ${uni}`;
+        document.getElementById('kpiStatsSub').textContent = `Mín: ${min.toFixed(2)} | Máx: ${max.toFixed(2)} | Muestras: ${validos.length}`;
+      } else {
+        document.getElementById('kpiStats').textContent = '—';
+        document.getElementById('kpiStatsSub').textContent = `Muestras: ${hist.length}`;
+      }
     }
 
     function renderEstado(data) {
       ultimoEstado = data;
+      if (data.timestamp_utc) {
+        const srvMs = new Date(data.timestamp_utc).getTime();
+        if (!isNaN(srvMs)) offsetServidorMs = srvMs - Date.now();
+      }
       const sa = data.sensor_activo || {};
-      const ult = data.ultimo_sensor_conectado || {};
-      procesarNotificacionesTransicion(sa);
+      if (typeof _mayrinHookEstado === 'function') _mayrinHookEstado(data, sa);
 
-      // Barra superior
-      document.getElementById('dotMqtt').className = 'dot ' + (data.mqtt_conectado ? 'ok' : 'err');
+      // Indicadores superiores
+      const dotMqtt = document.getElementById('dotMqtt');
+      dotMqtt.className = 'dot ' + (data.mqtt_conectado ? 'ok' : 'err');
       document.getElementById('txtMqtt').textContent = data.mqtt_conectado ? 'MQTT Conectado' : 'MQTT Desconectado';
 
       const devs = Object.values(data.dispositivos || {});
@@ -1718,434 +2661,1955 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('dotEsp').className = 'dot ' + (espOk ? 'ok' : 'warn');
       document.getElementById('txtEsp').textContent = espOk ? 'ESP32 En línea' : 'ESP32 Sin reporte';
 
-      const dotS = document.getElementById('dotEstadoSensor');
-      const txtS = document.getElementById('txtEstadoSensor');
-      const badgeS = document.getElementById('badgeEstadoSensor');
-      if (sa.estado_ui === 'sensor_confirmado') {
-        dotS.className = 'dot ok'; txtS.textContent = 'Sensor confirmado';
-        badgeS.className = 'badge ok'; badgeS.textContent = 'SENSOR CONFIRMADO';
-      } else if (sa.estado_ui === 'senal_sin_identificar') {
-        dotS.className = 'dot warn'; txtS.textContent = 'Señal sin identificar';
-        badgeS.className = 'badge warn'; badgeS.textContent = 'SEÑAL SIN IDENTIFICAR';
+      const dotModo = document.getElementById('dotModo');
+      const badgeModo = document.getElementById('badgeModo');
+      if (sa.modo === 'verificado') {
+        dotModo.className = 'dot ok';
+        document.getElementById('txtModo').textContent = 'Verificado';
+        badgeModo.className = 'badge ok'; badgeModo.textContent = 'VERIFICADO';
+      } else if (sa.modo === 'experimental') {
+        dotModo.className = 'dot warn';
+        document.getElementById('txtModo').textContent = 'Experimental';
+        badgeModo.className = 'badge warn'; badgeModo.textContent = 'EXPERIMENTAL';
       } else {
-        dotS.className = 'dot'; txtS.textContent = 'Sin sensor';
-        badgeS.className = sa.grafica_congelada ? 'badge freeze' : 'badge info';
-        badgeS.textContent = sa.grafica_congelada ? 'SIN SENSOR · CONGELADA' : 'SIN SENSOR';
+        dotModo.className = 'dot';
+        document.getElementById('txtModo').textContent = 'En espera';
+        badgeModo.className = 'badge info'; badgeModo.textContent = 'EN ESPERA';
       }
 
-      // KPI 1: Magnitud física
-      document.getElementById('kpiMagnitud').textContent = sa.conversion_ok ? sa.valor_convertido_texto : '—';
-      if (sa.estado_ui === 'sensor_confirmado') {
-        document.getElementById('kpiMagnitudSub').textContent = `${sa.magnitud || '—'} · Última act.: ${fmtHora(sa.fecha_lectura)}`;
-      } else if (sa.grafica_congelada) {
-        document.getElementById('kpiMagnitudSub').textContent = `Última lectura congelada · ${fmtHora(sa.fecha_lectura)}`;
-      } else if (sa.estado_ui === 'senal_sin_identificar') {
-        document.getElementById('kpiMagnitudSub').textContent = 'Confirma qué sensor conectaste en Telegram';
-      } else {
-        document.getElementById('kpiMagnitudSub').textContent = 'Sin sensor conectado';
-      }
+      // KPIs
+      document.getElementById('kpiMagnitud').textContent = sa.conversion_ok ? sa.valor_convertido_texto : 'Sin conversión activa';
+      document.getElementById('kpiMagnitudSub').textContent = `${sa.magnitud || '—'} · Última act.: ${fmtHora(sa.fecha_lectura)}`;
 
-      // KPI 2: Voltaje
       document.getElementById('kpiPin').textContent = sa.pin || 'GPIO32';
       if (sa.voltaje_v !== null && sa.voltaje_v !== undefined) {
-        document.getElementById('kpiVoltaje').textContent = `${Number(sa.voltaje_v).toFixed(3)} V`;
-        const suf = sa.grafica_congelada ? ' (congelado · pin en ~142 mV)' : ' (ref. desconectado ~142 mV)';
-        document.getElementById('kpiVoltajeSub').textContent = `${Number(sa.voltaje_mv).toFixed(1)} mV${suf}`;
-        const pct = Math.max(0, Math.min(100, (Number(sa.voltaje_v) / 3.3) * 100));
+        document.getElementById('kpiVoltaje').textContent = `${sa.voltaje_v.toFixed(3)} V`;
+        document.getElementById('kpiVoltajeSub').textContent = `${sa.voltaje_mv.toFixed(1)} mV (ref. desconectado ~142 mV)`;
+        const pct = Math.max(0, Math.min(100, (sa.voltaje_v / 3.3) * 100));
         document.getElementById('barVoltaje').style.width = pct.toFixed(1) + '%';
       } else {
-        document.getElementById('kpiVoltaje').textContent = 'Sin señal';
-        const refMv = sa.voltaje_canal_mv !== null && sa.voltaje_canal_mv !== undefined ? `${Number(sa.voltaje_canal_mv).toFixed(0)} mV` : '~142 mV';
-        document.getElementById('kpiVoltajeSub').textContent = `Canal en referencia (${refMv}) · excluido de gráfica`;
+        document.getElementById('kpiVoltaje').textContent = '—';
         document.getElementById('barVoltaje').style.width = '0%';
       }
 
-      // KPI 3: Sensor activo en sesión
-      document.getElementById('kpiSensor').textContent = sa.referencia || 'No asignado';
-      if (sa.estado_ui === 'sensor_confirmado') {
-        document.getElementById('kpiSensorSub').textContent = `ID físico: ${sa.sensor_id} · Presencia activa`;
-      } else if (sa.estado_ui === 'senal_sin_identificar') {
-        document.getElementById('kpiSensorSub').textContent = 'Señal física detectada · pendiente de confirmación en Telegram';
-      } else {
-        document.getElementById('kpiSensorSub').textContent = 'No asignado hasta confirmar en Telegram';
-      }
+      document.getElementById('kpiSensor').textContent = sa.referencia || 'Sin sensor';
+      document.getElementById('kpiSensorSub').textContent = sa.sensor_id ? `ID físico: ${sa.sensor_id}` : (sa.presencia_fisica ? 'Presencia física detectada' : 'Sin presencia confirmada');
 
-      // KPI 4: Último sensor conectado (con hora y última lectura válida)
-      if (ult && (ult.referencia || ult.sensor_id)) {
-        const nomUlt = ult.referencia ? `${ult.referencia}${ult.sensor_id ? ' (' + ult.sensor_id + ')' : ''}` : ult.sensor_id;
-        document.getElementById('kpiUltimoSensor').textContent = nomUlt;
-        document.getElementById('kpiUltimoHora').textContent = `Hora: ${fmtFechaHora(ult.fecha)}`;
-        const txtLect = ult.valor_convertido_texto
-          ? `${ult.valor_convertido_texto}${ult.voltaje_v != null ? ' · ' + Number(ult.voltaje_v).toFixed(3) + ' V' : ''}`
-          : (ult.voltaje_v != null ? `${Number(ult.voltaje_v).toFixed(3)} V` : '—');
-        document.getElementById('kpiUltimoLectura').textContent = `Última lectura válida: ${txtLect}`;
-      } else {
-        document.getElementById('kpiUltimoSensor').textContent = 'Ninguno aún';
-        document.getElementById('kpiUltimoHora').textContent = 'Hora: —';
-        document.getElementById('kpiUltimoLectura').textContent = 'Última lectura válida: —';
-      }
-
-      // Ficha técnica derecha
+      // Foto y metadata del activo
       const foto = document.getElementById('fotoActivo');
       if (sa.foto_url) {
-        foto.src = sa.foto_url; foto.style.display = 'block';
+        foto.src = sa.foto_url;
+        foto.style.display = 'block';
       } else {
         foto.style.display = 'none';
       }
       document.getElementById('metaActivo').innerHTML = `
-        <li><span>Estado</span><strong>${escHtml(sa.estado_ui_texto || 'Sin sensor')}</strong></li>
-        <li><span>Modelo</span><strong>${escHtml(sa.referencia || 'No asignado')}</strong></li>
+        <li><span>Modelo</span><strong>${escHtml(sa.referencia || '—')}</strong></li>
         <li><span>ID físico</span><code>${escHtml(sa.sensor_id || 'No asignado')}</code></li>
         <li><span>Magnitud</span><span>${escHtml(sa.magnitud || '—')}</span></li>
         <li><span>Unidad salida</span><code>${escHtml(sa.unidad_salida || '—')}</code></li>
-        <li><span>Tipo fórmula</span><code>${escHtml(sa.formula_tipo || 'No configurada')}</code></li>
-        <li><span>Ecuación</span><code>${escHtml(sa.ecuacion || '—')}</code></li>
-        <li><span>Gráfica</span><span>${sa.grafica_congelada ? '⏸ Congelada' : (sa.estado_ui === 'sensor_confirmado' ? '▶ En vivo' : '⚪ En espera')}</span></li>
+        <li><span>Tipo fórmula</span><code>${escHtml(sa.formula_tipo || 'Sin modelo calibrado')}</code></li>
+        <li style="display:block;"><span>Ecuación</span><code style="display:block;margin-top:6px;white-space:normal;word-break:break-word;line-height:1.45;text-align:left;">${escHtml(sa.ecuacion || 'Sin ecuación registrada')}</code></li>
+        <li><span>Presencia física</span><span>${sa.presencia_fisica ? '✅ Activa' : '⚪ No confirmada'}</span></li>
       `;
 
-      // Gráfica viva (respetando congelación y zoom fijo!)
-      document.getElementById('bannerCongelado').classList.toggle('show', Boolean(sa.grafica_congelada));
-      const hist = Array.isArray(sa.historial) ? sa.historial : [];
-      const prevLen = datosVivosCompletos.length;
-      datosVivosCompletos = hist;
-      metaVivoActual = sa.grafica_meta || metaVivoActual;
+      renderGrafica(sa);
 
-      document.getElementById('vivoEmpty').classList.toggle('show', hist.length === 0);
-
-      if (hist.length < prevLen) {
-        // Hubo cambio de sensor/sesión -> restablecer ventana
-        zoomVivoState.followLive = true;
-      }
-      if (zoomVivoState.followLive) {
-        zoomVivoState.startIdx = 0;
-        zoomVivoState.endIdx = Math.max(0, hist.length - 1);
-      } else {
-        // Mantener exactamente la ventana que el usuario acercó sin moverla
-        zoomVivoState.startIdx = Math.max(0, Math.min(zoomVivoState.startIdx, Math.max(0, hist.length - 1)));
-        zoomVivoState.endIdx = Math.max(zoomVivoState.startIdx, Math.min(zoomVivoState.endIdx, Math.max(0, hist.length - 1)));
-      }
-      actualizarBadgeZoomVivo();
-      pintarVentanaChart(chartVivo, datosVivosCompletos, serieVivo, metaVivoActual, zoomVivoState.startIdx, zoomVivoState.endIdx, false);
-
-      // Catálogo de sensores registrados + selector del explorador histórico
+      // Catalogo
       const cat = data.sensores_registrados || [];
       document.getElementById('countCatalogo').textContent = cat.length;
-      poblarSelectorHistorial(cat, sa.sensor_id || ult.sensor_id || '');
-
       const contCat = document.getElementById('catalogoSensores');
       if (!cat.length) {
         contCat.innerHTML = '<div class="empty">Todavía no hay sensores guardados en memoria.</div>';
       } else {
         contCat.innerHTML = cat.map((s, i) => `
-          <div class="sensor-card" onclick="abrirSensor(${i})">
+          <div class="sensor-tile" onclick="abrirSensor(${i})">
             ${s.foto_url ? `<img src="${escHtml(s.foto_url)}" alt="${escHtml(s.referencia)}" />` : ''}
-            <h4>${escHtml(s.referencia)}</h4>
-            <div class="sub">${escHtml(s.magnitud || 'Magnitud no definida')} · ${escHtml(s.pin || 'GPIO32')}</div>
-            <div style="display:flex;flex-wrap:wrap;gap:5px;">
-              ${s.sensor_id ? `<span class="badge ok">${escHtml(s.sensor_id)}</span>` : '<span class="badge info">Ficha modelo</span>'}
-              ${s.formula_tipo ? `<span class="badge freeze">${escHtml(s.formula_tipo.split(' ')[0])}</span>` : ''}
+            <div class="title">${escHtml(s.referencia)}</div>
+            <div class="sub">${escHtml(s.magnitud || 'Magnitud no indicada')} · ${escHtml(s.pin)}</div>
+            <div class="sub" style="margin-top:6px;">
+              ${s.sensor_id ? `<span class="badge ok">${escHtml(s.sensor_id)}</span>` : `<span class="badge info">Ficha modelo</span>`}
+              ${s.ultima_lectura !== null && s.ultima_lectura !== undefined ? ` <span class="badge warn">${escHtml(s.ultima_lectura)} ${escHtml(s.unidad)}</span>` : ''}
             </div>
           </div>
         `).join('');
       }
 
-      // Eventos recientes
+      // Eventos
       const evs = data.eventos || [];
       const contEv = document.getElementById('listaEventos');
       if (!evs.length) {
-        contEv.innerHTML = '<div class="empty">Sin eventos registrados recientemente.</div>';
+        contEv.innerHTML = '<div class="empty">Sin eventos recientes registrados.</div>';
       } else {
         contEv.innerHTML = evs.map(e => `
-          <div class="event-item">
-            <div class="ev-top">
-              <strong>${escHtml(e.evento)}</strong>
-              <span class="ev-time">${fmtFechaHora(e.fecha)}</span>
-            </div>
-            <div style="color:#cbd5e1;">${escHtml(e.detalle || '—')} ${e.origen ? `<code>${escHtml(e.origen)}</code>` : ''}</div>
+          <div class="ev-row">
+            <div><strong>${escHtml(e.evento)}</strong> ${e.origen ? `<code>${escHtml(e.origen)}</code>` : ''}</div>
+            <div style="color:#d1d5db;margin-top:2px;">${escHtml(e.detalle || '—')}</div>
+            <time>${escHtml(fmtHora(e.fecha))}</time>
           </div>
         `).join('');
       }
     }
 
-    // ---- Explorador de Historial de Gráficas Pasadas (Req 3) ----
-    function poblarSelectorHistorial(catalogo, preferidoId) {
-      const sel = document.getElementById('histSensorSelect');
-      const conId = catalogo.filter(s => s.sensor_id);
-      const firmaNueva = conId.map(s => `${s.sensor_id}:${s.referencia}`).join('|');
-      if (sel.dataset.firma === firmaNueva) return;
-      sel.dataset.firma = firmaNueva;
-      const valorPrevio = sel.value;
-
-      if (!conId.length) {
-        sel.innerHTML = '<option value="">Sin sensores físicos registrados</option>';
-        return;
-      }
-      sel.innerHTML = conId.map(s =>
-        `<option value="${escHtml(s.sensor_id)}">${escHtml(s.referencia)} (${escHtml(s.sensor_id)})</option>`
-      ).join('');
-
-      if (valorPrevio && conId.some(s => s.sensor_id === valorPrevio)) {
-        sel.value = valorPrevio;
-      } else if (preferidoId && conId.some(s => s.sensor_id === preferidoId)) {
-        sel.value = preferidoId;
-      }
-      if (!historialInicialCargado && sel.value) {
-        historialInicialCargado = true;
-        cargarHistorial();
-      }
-    }
-
-    function seleccionarRangoRapido(rango) {
-      rangoHistActual = rango;
-      document.getElementById('histDesde').value = '';
-      document.getElementById('histHasta').value = '';
-      document.querySelectorAll('.hist-rango').forEach(b => {
-        b.classList.toggle('active', b.dataset.rango === rango);
-      });
-      cargarHistorial();
-    }
-
-    function aplicarRangoFechas() {
-      rangoHistActual = '';
-      document.querySelectorAll('.hist-rango').forEach(b => b.classList.remove('active'));
-      cargarHistorial();
-    }
-
-    async function cargarHistorial() {
-      const sid = document.getElementById('histSensorSelect').value;
-      if (!sid) return;
-      const params = new URLSearchParams();
-      const desde = document.getElementById('histDesde').value;
-      const hasta = document.getElementById('histHasta').value;
-      if (desde) params.set('desde', desde);
-      if (hasta) params.set('hasta', hasta);
-      if (!desde && !hasta && rangoHistActual) params.set('rango', rangoHistActual);
-
-      try {
-        const res = await fetch(`/api/dashboard/sensor/${encodeURIComponent(sid)}/historial?${params.toString()}`, { cache: 'no-store' });
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        histRespuesta = await res.json();
-
-        const selSes = document.getElementById('histSesionSelect');
-        const sesiones = histRespuesta.sesiones || [];
-        selSes.innerHTML = `<option value="todas">Todas las sesiones (${sesiones.length}) · ${histRespuesta.total_puntos || 0} pts</option>` +
-          sesiones.map(s =>
-            `<option value="${s.sesion_id}">Sesión #${s.sesion_id} · ${fmtFechaHora(s.inicio)} → ${fmtHora(s.fin)} (${s.muestras} pts · ${fmtDuracion(s.duracion_seg)})</option>`
-          ).join('');
-
-        aplicarFiltroSesion();
-      } catch (err) {
-        document.getElementById('histResumen').textContent = 'Error consultando el historial: ' + err.message;
-      }
-    }
-
-    function aplicarFiltroSesion() {
-      if (!histRespuesta) return;
-      const sesVal = document.getElementById('histSesionSelect').value;
-      const todos = histRespuesta.puntos || [];
-      histPuntosFiltrados = sesVal === 'todas'
-        ? todos
-        : todos.filter(p => String(p.sesion_id) === String(sesVal));
-
-      zoomHistState = { zoomed: false, startIdx: 0, endIdx: Math.max(0, histPuntosFiltrados.length - 1) };
-      actualizarBadgeZoomHist();
-
-      const emptyEl = document.getElementById('histEmpty');
-      emptyEl.classList.toggle('show', histPuntosFiltrados.length === 0);
-
-      // Resumen estadístico del tramo
-      if (histPuntosFiltrados.length > 0) {
-        const vs = histPuntosFiltrados.map(p => p.voltaje_v).filter(v => v != null);
-        const ms = histPuntosFiltrados.map(p => p.convertido_num).filter(v => v != null);
-        const minV = Math.min(...vs).toFixed(3), maxV = Math.max(...vs).toFixed(3);
-        const uni = histRespuesta.unidad_salida || '';
-        const magResumen = ms.length
-          ? ` · <strong>${escHtml(histRespuesta.magnitud)}:</strong> ${Math.min(...ms).toFixed(2)} a ${Math.max(...ms).toFixed(2)} ${escHtml(uni)}`
-          : '';
-        document.getElementById('histResumen').innerHTML =
-          `<span><strong>Sensor:</strong> ${escHtml(histRespuesta.referencia)} (${escHtml(histRespuesta.sensor_id)})</span>` +
-          `<span><strong>Muestras:</strong> ${histPuntosFiltrados.length}</span>` +
-          `<span><strong>Tramo:</strong> ${fmtFechaHora(histPuntosFiltrados[0].fecha)} → ${fmtFechaHora(histPuntosFiltrados[histPuntosFiltrados.length - 1].fecha)}</span>` +
-          `<span><strong>Voltaje:</strong> ${minV}–${maxV} V${magResumen}</span>`;
-      } else {
-        document.getElementById('histResumen').textContent =
-          `Sin muestras para ${histRespuesta.referencia} en este filtro temporal.`;
-      }
-
-      pintarVentanaChart(
-        chartHist,
-        histPuntosFiltrados,
-        serieHist,
-        {
-          magnitud: histRespuesta.magnitud,
-          unidad_salida: histRespuesta.unidad_salida,
-          pin: 'GPIO32',
-        },
-        0,
-        Math.max(0, histPuntosFiltrados.length - 1),
-        true
-      );
-    }
-
-    function actualizarBadgeZoomHist() {
-      const b = document.getElementById('badgeZoomHist');
-      const n = histPuntosFiltrados.length;
-      if (!zoomHistState.zoomed || n <= 1) {
-        b.className = 'badge info';
-        b.textContent = `Vista completa del tramo (${n} pts)`;
-      } else {
-        const win = zoomHistState.endIdx - zoomHistState.startIdx + 1;
-        b.className = 'badge warn';
-        b.textContent = `Zoom ${(n / win).toFixed(1)}x (${win}/${n} pts)`;
-      }
-    }
-
-    function zoomHist(dir) {
-      const n = histPuntosFiltrados.length;
-      if (n < 4) return;
-      const curWin = zoomHistState.endIdx - zoomHistState.startIdx + 1;
-      const center = Math.floor((zoomHistState.startIdx + zoomHistState.endIdx) / 2);
-      const nuevoWin = dir > 0
-        ? Math.max(5, Math.floor(curWin * 0.65))
-        : Math.min(n, Math.ceil(curWin * 1.5));
-      let s = Math.max(0, center - Math.floor(nuevoWin / 2));
-      let e = s + nuevoWin - 1;
-      if (e >= n) { e = n - 1; s = Math.max(0, e - nuevoWin + 1); }
-      zoomHistState = { zoomed: nuevoWin < n, startIdx: s, endIdx: e };
-      actualizarBadgeZoomHist();
-      pintarVentanaChart(chartHist, histPuntosFiltrados, serieHist, histRespuesta || {}, s, e, true);
-    }
-
-    function panHist(dir) {
-      const n = histPuntosFiltrados.length;
-      if (n < 4 || !zoomHistState.zoomed) return;
-      const win = zoomHistState.endIdx - zoomHistState.startIdx + 1;
-      const paso = Math.max(2, Math.floor(win * 0.25)) * dir;
-      let s = zoomHistState.startIdx + paso;
-      let e = zoomHistState.endIdx + paso;
-      if (s < 0) { s = 0; e = Math.min(n - 1, win - 1); }
-      if (e >= n) { e = n - 1; s = Math.max(0, e - win + 1); }
-      zoomHistState.startIdx = s; zoomHistState.endIdx = e;
-      actualizarBadgeZoomHist();
-      pintarVentanaChart(chartHist, histPuntosFiltrados, serieHist, histRespuesta || {}, s, e, true);
-    }
-
-    function resetZoomHist() {
-      zoomHistState = { zoomed: false, startIdx: 0, endIdx: Math.max(0, histPuntosFiltrados.length - 1) };
-      actualizarBadgeZoomHist();
-      pintarVentanaChart(chartHist, histPuntosFiltrados, serieHist, histRespuesta || {}, 0, zoomHistState.endIdx, true);
-    }
-
-    function cambiarSerieHist(nueva) {
-      serieHist = nueva;
-      document.getElementById('btnHistMag').classList.toggle('active', nueva === 'magnitud');
-      document.getElementById('btnHistVolt').classList.toggle('active', nueva === 'voltaje');
-      pintarVentanaChart(chartHist, histPuntosFiltrados, serieHist, histRespuesta || {}, zoomHistState.startIdx, zoomHistState.endIdx, true);
-    }
-
-    // ---- Exportación CSV (UTF-8 BOM para Excel) ----
-    function descargarCsv(nombreArchivo, filas) {
-      const contenido = '\uFEFF' + filas.map(f => f.join(',')).join('\r\n');
-      const blob = new Blob([contenido], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url; a.download = nombreArchivo;
-      document.body.appendChild(a); a.click(); a.remove();
-      URL.revokeObjectURL(url);
-    }
-
-    function exportarCsvVivo() {
-      if (!datosVivosCompletos.length) {
-        mostrarToast('Sin datos', 'No hay muestras en la gráfica principal para exportar.', 'warn', 4000);
-        return;
-      }
-      const filas = [['fecha', 'voltaje_v', 'voltaje_mv', 'valor_convertido', 'texto_convertido']];
-      datosVivosCompletos.forEach(p => filas.push([
-        p.fecha || '',
-        p.voltaje_v ?? '',
-        p.voltaje_mv ?? '',
-        p.convertido_num ?? '',
-        `"${String(p.convertido_texto || '').replace(/"/g, '""')}"`
-      ]));
-      descargarCsv(`mayrin_vivo_${new Date().toISOString().slice(0,19).replace(/[:T]/g,'-')}.csv`, filas);
-    }
-
-    function exportarCsvHistorial() {
-      if (!histPuntosFiltrados.length || !histRespuesta) {
-        mostrarToast('Tramo vacío', 'No hay muestras en el tramo histórico consultado para exportar.', 'warn', 4000);
-        return;
-      }
-      const filas = [['sensor_id', 'referencia', 'sesion_id', 'fecha', 'voltaje_v', 'voltaje_mv', 'magnitud', 'valor_convertido', 'unidad', 'texto_convertido']];
-      histPuntosFiltrados.forEach(p => filas.push([
-        histRespuesta.sensor_id || '',
-        `"${String(histRespuesta.referencia || '').replace(/"/g, '""')}"`,
-        p.sesion_id ?? '',
-        p.fecha || '',
-        p.voltaje_v ?? '',
-        p.voltaje_mv ?? '',
-        `"${String(histRespuesta.magnitud || '').replace(/"/g, '""')}"`,
-        p.convertido_num ?? '',
-        `"${String(histRespuesta.unidad_salida || '').replace(/"/g, '""')}"`,
-        `"${String(p.convertido_texto || '').replace(/"/g, '""')}"`
-      ]));
-      const sid = histRespuesta.sensor_id || 'sensor';
-      descargarCsv(`mayrin_historial_${sid}_${new Date().toISOString().slice(0,10)}.csv`, filas);
-    }
-
-    // ---- Modal de detalle de sensor ----
-    function abrirSensor(indice) {
-      const cat = (ultimoEstado && ultimoEstado.sensores_registrados) || [];
-      const s = cat[indice];
+    async function abrirSensor(indice) {
+      if (!ultimoEstado) return;
+      const s = (ultimoEstado.sensores_registrados || [])[indice];
       if (!s) return;
       document.getElementById('modalTitulo').textContent = `${s.referencia} ${s.sensor_id ? '(' + s.sensor_id + ')' : ''}`;
       const mf = document.getElementById('modalFoto');
       if (s.foto_url) { mf.src = s.foto_url; mf.style.display = 'block'; } else { mf.style.display = 'none'; }
-
+      const lecturaTxt = (s.ultima_lectura !== null && s.ultima_lectura !== undefined)
+        ? `${s.ultima_lectura} ${s.unidad || ''}${s.fecha_ultima_lectura ? ' (' + fmtHora(s.fecha_ultima_lectura) + ')' : ''}`
+        : '—';
       document.getElementById('modalMeta').innerHTML = `
-        <li><span>ID físico</span><code>${escHtml(s.sensor_id || 'Ficha de modelo')}</code></li>
+        <li><span>Tipo registro</span><span>${s.sensor_id ? 'Unidad física confirmada' : 'Ficha de modelo'}</span></li>
         ${s.fabricante ? `<li><span>Fabricante</span><span>${escHtml(s.fabricante)}</span></li>` : ''}
         <li><span>Magnitud</span><span>${escHtml(s.magnitud || '—')}</span></li>
-        <li><span>Pin</span><code>${escHtml(s.pin || 'GPIO32')}</code></li>
-        <li><span>Tipo fórmula</span><code>${escHtml(s.formula_tipo || 'No configurada')}</code></li>
-        <li><span>Ecuación</span><code>${escHtml(s.ecuacion || '—')}</code></li>
-        ${s.justificacion ? `<li style="display:block;"><span>Notas técnicas</span><p style="margin:6px 0 0;color:#cbd5e1;line-height:1.4;">${escHtml(s.justificacion)}</p></li>` : ''}
+        ${s.unidad_salida ? `<li><span>Unidad salida</span><code>${escHtml(s.unidad_salida)}</code></li>` : ''}
+        ${s.tipo_senal ? `<li><span>Tipo de señal</span><span>${escHtml(s.tipo_senal)}</span></li>` : ''}
+        <li><span>Pin / Canal</span><code>${escHtml(s.pin || '—')}</code></li>
+        <li><span>Última lectura</span><span>${escHtml(lecturaTxt)}</span></li>
+        ${s.rango_entrada ? `<li><span>Rango entrada</span><code>${escHtml(s.rango_entrada)}</code></li>` : ''}
+        ${s.rango_salida ? `<li><span>Rango salida</span><code>${escHtml(s.rango_salida)}</code></li>` : ''}
+        <li><span>Tipo fórmula</span><code>${escHtml(s.formula_tipo || 'Sin modelo calibrado aún')}</code></li>
+        <li style="display:block;"><span>Ecuación</span><code style="display:block;margin-top:6px;white-space:normal;word-break:break-word;line-height:1.45;text-align:left;">${escHtml(s.ecuacion || 'Sin ecuación registrada en memoria')}</code></li>
+        ${s.justificacion ? `<li style="display:block;"><span>Notas técnicas</span><p style="margin:6px 0 0;color:#d1d5db;line-height:1.4;">${escHtml(s.justificacion)}</p></li>` : ''}
       `;
-      const btnHist = document.getElementById('btnVerEnHistorial');
-      btnHist.style.display = s.sensor_id ? 'inline-flex' : 'none';
-      btnHist.onclick = () => {
-        cerrarModal();
-        const sel = document.getElementById('histSensorSelect');
-        sel.value = s.sensor_id;
-        seleccionarRangoRapido('todo');
-        sel.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      };
       document.getElementById('modalSensor').classList.add('open');
+
+      const wrap = document.getElementById('modalChartWrap');
+      if (chartModal) { chartModal.destroy(); chartModal = null; }
+      if (!s.sensor_id || typeof Chart === 'undefined') {
+        wrap.style.display = 'none';
+        return;
+      }
+      wrap.style.display = 'block';
+      try {
+        const res = await fetch(`/api/dashboard/sensor/${encodeURIComponent(s.sensor_id)}/historial`);
+        const data = await res.json();
+        const pts = data.historial || [];
+        if (!pts.length) { wrap.style.display = 'none'; return; }
+        chartModal = new Chart(document.getElementById('graficaModal').getContext('2d'), {
+          type: 'line',
+          data: {
+            labels: pts.map(p => fmtHora(p.fecha)),
+            datasets: [{ label: `Historial ${s.referencia} (V)`, data: pts.map(p => p.voltaje_v), borderColor: '#22c55e', backgroundColor: 'rgba(34,197,94,0.12)', fill: true, tension: 0.2 }]
+          },
+          options: {
+            responsive: true, maintainAspectRatio: false, animation: false,
+            scales: {
+              x: { title: { display: true, text: 'Hora (AM / PM)', color: '#cbd5e1' }, ticks: { color: '#9ca3af', maxTicksLimit: 6 } },
+              y: { title: { display: true, text: 'Voltaje (V)', color: '#cbd5e1' }, ticks: { color: '#9ca3af' } }
+            }
+          }
+        });
+      } catch (e) { wrap.style.display = 'none'; }
     }
 
     function cerrarModal() {
       document.getElementById('modalSensor').classList.remove('open');
     }
 
+    function exportarCSV() {
+      if (!ultimoEstado || !ultimoEstado.sensor_activo) return;
+      const hist = ultimoEstado.sensor_activo.historial || [];
+      const filas = [['fecha', 'voltaje_V', 'voltaje_mV', 'convertido_num', 'convertido_texto']];
+      hist.forEach(p => filas.push([p.fecha || '', p.voltaje_v ?? '', p.voltaje_mv ?? '', p.convertido_num ?? '', `"${String(p.convertido_texto || '').replace(/"/g, '""')}"`]));
+      const csv = filas.map(r => r.join(',')).join('\n');
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `mayrin_${(ultimoEstado.sensor_activo.referencia || 'datos').replace(/\W+/g, '_')}.csv`;
+      a.click();
+    }
+
     async function actualizar() {
       try {
         const r = await fetch('/api/dashboard/estado', { cache: 'no-store' });
         if (!r.ok) return;
-        const data = await r.json();
-        renderEstado(data);
+        renderEstado(await r.json());
       } catch (err) {
-        console.error('Error refrescando estado:', err);
+        document.getElementById('dotMqtt').className = 'dot err';
       }
     }
 
-    chartVivo = crearChartBase('graficaViva', '#38bdf8');
-    chartHist = crearChartBase('graficaHistorial', '#38bdf8');
-    actualizarReloj();
-    setInterval(actualizarReloj, 1000);
+    function programarRefresco() {
+      if (timerId) clearInterval(timerId);
+      const ms = parseInt(document.getElementById('selIntervalo').value, 10);
+      if (ms > 0) timerId = setInterval(actualizar, ms);
+    }
+
+    document.getElementById('selIntervalo').addEventListener('change', programarRefresco);
+    iniciarRelojSincronizado();
+    
+    const _mfEl = document.getElementById('modalFoto');
+    if (_mfEl) _mfEl.addEventListener('click', () => abrirLightbox(_mfEl.src));
+    const _faEl = document.getElementById('fotoActivo');
+    if (_faEl) _faEl.addEventListener('click', () => abrirLightbox(_faEl.src));
+    document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') cerrarLightbox(); });
+
+      
+    ['metaActivo', 'modalMeta'].forEach(function(id) {
+      const el = document.getElementById(id);
+      if (el && typeof MutationObserver !== 'undefined') {
+        new MutationObserver(function() { aplicarFormatoFormulasDOM(); }).observe(el, { childList: true });
+      }
+    });
+    window.addEventListener('load', aplicarFormatoFormulasDOM);
+    setTimeout(aplicarFormatoFormulasDOM, 500);
+    setTimeout(aplicarFormatoFormulasDOM, 1500);
+
+    /* MAYRIN_LAB_JS_START */
+    const LAB_NL = String.fromCharCode(10);
+    const LAB_BOM = String.fromCharCode(0xFEFF);
+    const LAB_Q = String.fromCharCode(34);
+
+    let labVentana = 'todas';
+    let labCorteMs = 0;
+    let labPausado = false;
+    let labEstadoPendiente = null;
+    let labUmbralMin = null;
+    let labUmbralMax = null;
+    let labSonidoActivo = false;
+    let labAudioCtx = null;
+    let labAlarmaActiva = false;
+    let labAlarmaInterval = null;
+    let labAlarmaNodos = [];
+    let labEtiquetas = [];
+    let labUltimoAnalisis = null;
+    let labUltimoResumen = null;
+    let labModalStatKey = null;
+
+    const LAB_STAT_INFO = {
+      media: {
+        titulo: 'Media aritmética (x̄)',
+        valId: 'labStatMedia',
+        subId: 'labStatMediaSub',
+        queEs: 'Es el promedio de todas las lecturas numéricas válidas dentro de la ventana temporal seleccionada. Representa el nivel central típico de la señal.',
+        formula: 'x̄ = (x1 + x2 + ... + xN) / N',
+        detalleExtra: 'El número grande muestra el promedio en la unidad de la serie activa (magnitud física o voltios). El texto pequeño "«Sobre N muestras válidas»" indica exactamente cuántos puntos numéricos entraron en el cálculo.',
+        comoInterpretar: 'Compárala con la Mediana (Q2): si son muy parecidas, la señal es simétrica; si se separan, hubo picos bruscos o un cambio fuerte durante la ventana.'
+      },
+      moda: {
+        titulo: 'Moda (valor más frecuente)',
+        valId: 'labStatModa',
+        subId: 'labStatModaSub',
+        queEs: 'Es el valor (o estado) que se repite con mayor frecuencia dentro de la ventana activa.',
+        formula: 'Moda = valor con máxima frecuencia absoluta',
+        detalleExtra: 'El número grande es el valor más repetido (si hay empate muestra dos valores o "+k"). En el texto pequeño: "A/N (P%)" indica cuántas lecturas coincidieron y qué porcentaje representan; "paso" es el redondeo usado para agrupar lecturas continuas (o "estado dominante" en sensores discretos).',
+        comoInterpretar: 'Un porcentaje alto indica una variable estable o en estado estacionario. "Sin repetición" significa que el sensor está cambiando continuamente entre muestra y muestra.'
+      },
+      std: {
+        titulo: 'Desviación estándar muestral (σ / s)',
+        valId: 'labStatStd',
+        subId: 'labStatStdSub',
+        queEs: 'Mide qué tanto se dispersan o alejan las lecturas alrededor de la media. Cuanto menor sea, más estable es la medición.',
+        formula: 's = √[ Σ(xi − x̄)² / (N − 1) ]',
+        detalleExtra: 'El símbolo "±" indica la amplitud típica de variación en torno a la media. En las letras pequeñas: "CV" es el Coeficiente de Variación (s / |x̄| × 100%, dispersión relativa en porcentaje) y "s (N-1)" aclara que se usa la fórmula muestral insesgada (corrección de Bessel).',
+        comoInterpretar: 'En reposo, una desviación baja confirma buena repetibilidad. Si crece de golpe, revisa si aplicaste un estímulo físico o si hay ruido eléctrico.'
+      },
+      mediana: {
+        titulo: 'Mediana (Percentil 50 · Q2)',
+        valId: 'labStatMediana',
+        subId: 'labStatMedianaSub',
+        queEs: 'Es el valor central exacto cuando todas las muestras de la ventana se ordenan de menor a mayor: la mitad queda por debajo y la otra mitad por encima.',
+        formula: 'Q2 = percentil 50 de las muestras ordenadas',
+        detalleExtra: 'El número grande es el segundo cuartil (Q2). El texto pequeño "Mín | Máx" recuerda los extremos inferior y superior entre los cuales se ubica ese centro.',
+        comoInterpretar: 'Es más robusta que la media frente a picos aislados (outliers). Si ocurre una lectura anómala puntual, la mediana casi no se mueve.'
+      },
+      minmax: {
+        titulo: 'Mínimo, Máximo y Rango',
+        valId: 'labStatMinMax',
+        subId: 'labStatRangoSub',
+        queEs: 'Resume los valores extremos absoluto más bajo y más alto registrados durante la ventana activa, junto con la amplitud total recorrida.',
+        formula: 'Rango = Máx − Mín',
+        detalleExtra: 'El número grande muestra "Mínimo / Máximo" en la unidad activa. Las letras pequeñas muestran "Rango (Máx−Mín)", que es la diferencia exacta entre ambos extremos.',
+        comoInterpretar: 'Sirve para cuantificar la excursión total ante un experimento (por ejemplo, cuántos grados subió al tocar el termistor) o comprobar si se superaron límites seguros.'
+      },
+      tasa: {
+        titulo: 'Tasa de cambio (pendiente temporal)',
+        valId: 'labStatTasa',
+        subId: 'labStatTasaSub',
+        queEs: 'Estima la velocidad y dirección con la que está subiendo o bajando la señal a lo largo del tiempo mediante regresión lineal sobre la ventana activa.',
+        formula: 'm = Σ(ti − t̄)(yi − ȳ) / Σ(ti − t̄)²  [unidad/min]',
+        detalleExtra: 'El valor grande muestra la pendiente con signo ("+" sube, "-" baja) en unidades por minuto. El texto pequeño indica el estado (↗ Subiendo, → Estable o ↘ Bajando) y entre paréntesis los segundos totales que abarca la ventana.',
+        comoInterpretar: 'Permite verificar si el sensor ya alcanzó equilibrio térmico/eléctrico (→ Estable) o detectar calentamiento, enfriamiento o deriva progresiva.'
+      },
+      hz: {
+        titulo: 'Frecuencia de muestreo efectiva (MQTT)',
+        valId: 'labStatHz',
+        subId: 'labStatHzSub',
+        queEs: 'Mide con qué cadencia real llegan las lecturas desde el ESP32 / broker MQTT al dashboard dentro de la ventana actual.',
+        formula: 'f = 1 / mediana(Δt)  [Hz]',
+        detalleExtra: 'El número grande se expresa en Hertz (lecturas por segundo). Las letras pequeñas "Cada ~X s" muestran el tiempo típico (mediana) entre dos muestras consecutivas, ignorando pausas largas.',
+        comoInterpretar: 'Ayuda a vigilar la salud del enlace Wi-Fi y MQTT. Si la frecuencia baja de forma inesperada o el intervalo en segundos crece mucho, puede haber latencia o pérdida de paquetes.'
+      },
+      ruido: {
+        titulo: 'Ruido eléctrico del ADC (GPIO32)',
+        valId: 'labStatRuido',
+        subId: 'labStatRuidoSub',
+        queEs: 'Evalúa la dispersión del voltaje crudo capturado en el pin analógico GPIO32 del ESP32, sin importar si la gráfica muestra voltaje o la magnitud convertida.',
+        formula: 'Ruido RMS ≈ s(V_ADC) en mV  |  Vpp = V_max − V_min',
+        detalleExtra: 'El número grande ("±X mV") es la desviación estándar del canal analógico en milivoltios (1 V = 1000 mV). El texto pequeño "Pico-pico" es la amplitud total entre el voltaje más alto y más bajo de la ventana.',
+        comoInterpretar: 'Con el sensor quieto, pocos milivoltios indican buena alimentación y cableado estable. Si es alto sin haber estímulo físico, revisa conexiones, tierra (GND) o interferencias.'
+      }
+    };
+
+    function labEsc(v) {
+      return String(v === null || v === undefined ? '' : v)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function labParseMs(iso) {
+      if (!iso) return NaN;
+      const t = Date.parse(iso);
+      return isFinite(t) ? t : NaN;
+    }
+
+    function labNombreVentana() {
+      const limpiaHora = labCorteMs ? fmtHora(new Date(labCorteMs).toISOString()) : 'ahora';
+      const mapa = {
+        todas: 'Toda la sesión (hoy)',
+        n20: 'Últimas 20 muestras',
+        n50: 'Últimas 50 muestras',
+        m2: 'Últimos 2 min',
+        m10: 'Últimos 10 min',
+        desde_limpia: 'Desde limpieza (' + limpiaHora + ')'
+      };
+      return mapa[labVentana] || 'Toda la sesión';
+    }
+
+    function labFiltrarHistorial(hist) {
+      const arr = Array.isArray(hist) ? hist : [];
+      if (!arr.length) return [];
+      if (labVentana === 'desde_limpia' && labCorteMs > 0) {
+        return arr.filter(function(p) {
+          const ms = labParseMs(p.fecha);
+          return isFinite(ms) ? ms >= labCorteMs : true;
+        });
+      }
+      if (labVentana === 'n20') return arr.slice(-20);
+      if (labVentana === 'n50') return arr.slice(-50);
+      if (labVentana === 'm2' || labVentana === 'm10') {
+        const mins = labVentana === 'm2' ? 2 : 10;
+        let refMs = NaN;
+        for (let i = arr.length - 1; i >= 0; i--) {
+          const ms = labParseMs(arr[i].fecha);
+          if (isFinite(ms)) { refMs = ms; break; }
+        }
+        if (!isFinite(refMs)) refMs = Date.now();
+        const lim = refMs - mins * 60000;
+        return arr.filter(function(p) {
+          const ms = labParseMs(p.fecha);
+          return isFinite(ms) ? ms >= lim : true;
+        });
+      }
+      return arr;
+    }
+
+    function labAsegurarAudio() {
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return null;
+        if (!labAudioCtx) labAudioCtx = new Ctx();
+        if (labAudioCtx.state === 'suspended') labAudioCtx.resume();
+        return labAudioCtx;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function labTocarPulsoAlarma() {
+      const ctx = labAsegurarAudio();
+      if (!ctx) return;
+      try {
+        const t0 = ctx.currentTime;
+        const osc1 = ctx.createOscillator();
+        const osc2 = ctx.createOscillator();
+        const filt = ctx.createBiquadFilter();
+        const comp = ctx.createDynamicsCompressor();
+        const g1 = ctx.createGain();
+        const g2 = ctx.createGain();
+        const master = ctx.createGain();
+
+        osc1.type = 'sawtooth';
+        osc1.frequency.setValueAtTime(920, t0);
+        osc1.frequency.setValueAtTime(1320, t0 + 0.24);
+
+        osc2.type = 'square';
+        osc2.frequency.setValueAtTime(1840, t0);
+        osc2.frequency.setValueAtTime(1980, t0 + 0.24);
+
+        filt.type = 'lowpass';
+        filt.frequency.setValueAtTime(3200, t0);
+
+        g1.gain.setValueAtTime(0.75, t0);
+        g2.gain.setValueAtTime(0.32, t0);
+
+        master.gain.setValueAtTime(0.001, t0);
+        master.gain.linearRampToValueAtTime(0.58, t0 + 0.02);
+        master.gain.setValueAtTime(0.58, t0 + 0.46);
+        master.gain.exponentialRampToValueAtTime(0.001, t0 + 0.54);
+
+        osc1.connect(g1);
+        osc2.connect(g2);
+        g1.connect(filt);
+        g2.connect(filt);
+        filt.connect(master);
+        master.connect(comp);
+        comp.connect(ctx.destination);
+
+        const lote = [osc1, osc2, g1, g2, filt, master, comp];
+        lote.forEach(function(n) { labAlarmaNodos.push(n); });
+
+        osc1.onended = function() {
+          lote.forEach(function(n) {
+            const idx = labAlarmaNodos.indexOf(n);
+            if (idx !== -1) labAlarmaNodos.splice(idx, 1);
+            try { n.disconnect(); } catch (e) {}
+          });
+        };
+
+        osc1.start(t0);
+        osc2.start(t0);
+        osc1.stop(t0 + 0.55);
+        osc2.stop(t0 + 0.55);
+      } catch (e) {}
+    }
+
+    function labIniciarAlarma() {
+      if (labAlarmaActiva) return;
+      labAlarmaActiva = true;
+      const lbl = document.getElementById('lblLabSonido');
+      if (lbl) lbl.classList.add('ringing');
+      labTocarPulsoAlarma();
+      labAlarmaInterval = setInterval(function() {
+        if (!labAlarmaActiva || !labSonidoActivo) {
+          labDetenerAlarma();
+          return;
+        }
+        labTocarPulsoAlarma();
+      }, 750);
+    }
+
+    function labDetenerAlarma() {
+      labAlarmaActiva = false;
+      if (labAlarmaInterval) {
+        clearInterval(labAlarmaInterval);
+        labAlarmaInterval = null;
+      }
+      labAlarmaNodos.forEach(function(n) {
+        try { if (typeof n.stop === 'function') n.stop(); } catch (e) {}
+        try { if (typeof n.disconnect === 'function') n.disconnect(); } catch (e) {}
+      });
+      labAlarmaNodos = [];
+      const lbl = document.getElementById('lblLabSonido');
+      if (lbl) lbl.classList.remove('ringing');
+    }
+
+    function labRefrescarModalAbierto() {
+      if (!labModalStatKey) return;
+      const info = LAB_STAT_INFO[labModalStatKey];
+      if (!info) return;
+      const elVal = document.getElementById(info.valId);
+      const elSub = document.getElementById(info.subId);
+      const mVal = document.getElementById('labModalVal');
+      const mSub = document.getElementById('labModalSub');
+      const mCtx = document.getElementById('labModalCtx');
+      if (mVal) mVal.textContent = elVal ? elVal.textContent : '—';
+      if (mSub) mSub.textContent = elSub ? elSub.textContent : '—';
+      if (mCtx && labUltimoResumen) {
+        mCtx.textContent = 'Serie: ' + labUltimoResumen.serie_activa
+          + ' · ' + labUltimoResumen.ventana_texto
+          + ' · N=' + (labUltimoResumen.stats ? labUltimoResumen.stats.n : 0);
+      }
+    }
+
+    function labAbrirModalStat(key) {
+      const info = LAB_STAT_INFO[key];
+      const modal = document.getElementById('labStatModal');
+      if (!info || !modal) return;
+      labModalStatKey = key;
+      const setT = function(id, v) { const e = document.getElementById(id); if (e) e.textContent = v; };
+      setT('labModalTitle', info.titulo);
+      setT('labModalQueEs', info.queEs);
+      setT('labModalFormula', info.formula);
+      setT('labModalDetalle', info.detalleExtra);
+      setT('labModalInterp', info.comoInterpretar);
+      labRefrescarModalAbierto();
+      modal.classList.add('open');
+    }
+    window.labAbrirModalStat = labAbrirModalStat;
+
+    function labCerrarModalStat() {
+      const modal = document.getElementById('labStatModal');
+      if (modal) modal.classList.remove('open');
+      labModalStatKey = null;
+    }
+    window.labCerrarModalStat = labCerrarModalStat;
+
+    function labCalcularModa(vals, uni) {
+      if (!vals.length) return { texto: '—', sub: 'Sin datos' };
+      const minV = Math.min.apply(null, vals);
+      const maxV = Math.max.apply(null, vals);
+      const rango = maxV - minV;
+      let step = 0.1, dec = 1;
+      if (uni === 'V') {
+        if (rango < 0.05) { step = 0.005; dec = 3; }
+        else { step = 0.01; dec = 2; }
+      } else if (rango > 50) {
+        step = 0.5; dec = 1;
+      } else if (rango >= 1) {
+        step = 0.1; dec = 1;
+      } else if (rango >= 0.05) {
+        step = 0.01; dec = 2;
+      } else {
+        step = 0.001; dec = 3;
+      }
+
+      const conteo = {};
+      let maxF = 0;
+      vals.forEach(function(v) {
+        const b = (Math.round(v / step) * step).toFixed(dec);
+        conteo[b] = (conteo[b] || 0) + 1;
+        if (conteo[b] > maxF) maxF = conteo[b];
+      });
+
+      const tops = Object.keys(conteo).filter(function(k) { return conteo[k] === maxF; }).sort(function(a, b) { return parseFloat(a) - parseFloat(b); });
+      if (maxF <= 1 && vals.length > 1) {
+        return { texto: 'Sin repetición', sub: 'Valores únicos (paso ' + step + (uni ? ' ' + uni : '') + ')' };
+      }
+      const pct = Math.round((maxF / vals.length) * 100);
+      let txt = tops[0] + (uni ? ' ' + uni : '');
+      if (tops.length === 2) txt = tops[0] + ' / ' + tops[1] + (uni ? ' ' + uni : '');
+      else if (tops.length > 2) txt = tops[0] + (uni ? ' ' + uni : '') + ' (+' + (tops.length - 1) + ')';
+      return {
+        texto: txt,
+        sub: maxF + '/' + vals.length + ' (' + pct + '%) · paso ' + step
+      };
+    }
+
+    function labCalcularModaDiscreta(hist) {
+      const textos = hist.map(function(p) { return String(p.convertido_texto || '').trim(); }).filter(Boolean);
+      if (!textos.length) return { texto: '—', sub: 'Sin estados' };
+      const conteo = {};
+      let maxF = 0;
+      textos.forEach(function(t) {
+        conteo[t] = (conteo[t] || 0) + 1;
+        if (conteo[t] > maxF) maxF = conteo[t];
+      });
+      const top = Object.keys(conteo).find(function(k) { return conteo[k] === maxF; }) || '—';
+      const pct = Math.round((maxF / textos.length) * 100);
+      return { texto: top, sub: maxF + '/' + textos.length + ' (' + pct + '%) · estado dominante' };
+    }
+
+    function labCalcularTasa(hist, usarMag, uni) {
+      const pts = [];
+      hist.forEach(function(p) {
+        const ms = labParseMs(p.fecha);
+        const y = usarMag ? p.convertido_num : p.voltaje_v;
+        if (isFinite(ms) && typeof y === 'number' && isFinite(y)) {
+          pts.push({ t: ms, y: y });
+        }
+      });
+      if (pts.length < 3) return { texto: '—', sub: 'Requiere ≥ 3 muestras' };
+      const t0 = pts[0].t;
+      const spanS = (pts[pts.length - 1].t - t0) / 1000;
+      if (spanS < 2) return { texto: '0.00 ' + uni + '/min', sub: 'Ventana muy corta' };
+
+      let sx = 0, sy = 0;
+      const xs = pts.map(function(p) { return (p.t - t0) / 60000; });
+      for (let i = 0; i < pts.length; i++) { sx += xs[i]; sy += pts[i].y; }
+      const mx = sx / pts.length;
+      const my = sy / pts.length;
+      let num = 0, den = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const dx = xs[i] - mx;
+        num += dx * (pts[i].y - my);
+        den += dx * dx;
+      }
+      const slope = den > 0 ? (num / den) : 0;
+      const umbralEstable = uni === 'V' ? 0.005 : 0.05;
+      const dir = Math.abs(slope) < umbralEstable ? '→ Estable' : (slope > 0 ? '↗ Subiendo' : '↘ Bajando');
+      const dec = uni === 'V' ? 3 : 2;
+      return {
+        texto: (slope >= 0 ? '+' : '') + slope.toFixed(dec) + ' ' + uni + '/min',
+        sub: dir + ' (' + Math.round(spanS) + ' s)'
+      };
+    }
+
+    function labCalcularHz(hist) {
+      const dts = [];
+      let prev = NaN;
+      hist.forEach(function(p) {
+        const ms = labParseMs(p.fecha);
+        if (isFinite(ms)) {
+          if (isFinite(prev)) {
+            const dt = (ms - prev) / 1000;
+            if (dt >= 0.05 && dt <= 120) dts.push(dt);
+          }
+          prev = ms;
+        }
+      });
+      if (!dts.length) return { texto: '—', sub: 'Sin intervalos' };
+      dts.sort(function(a, b) { return a - b; });
+      const med = dts[Math.floor(dts.length / 2)];
+      const hz = med > 0 ? (1 / med) : 0;
+      return { texto: hz.toFixed(2) + ' Hz', sub: 'Cada ~' + med.toFixed(1) + ' s' };
+    }
+
+    function labCalcularRuidoADC(hist) {
+      const mvs = [];
+      hist.forEach(function(p) {
+        let mv = null;
+        if (typeof p.voltaje_mv === 'number' && isFinite(p.voltaje_mv)) mv = p.voltaje_mv;
+        else if (typeof p.voltaje_v === 'number' && isFinite(p.voltaje_v)) mv = p.voltaje_v * 1000;
+        if (mv !== null) mvs.push(mv);
+      });
+      if (!mvs.length) return { texto: '—', sub: 'Sin lecturas ADC' };
+      const avg = mvs.reduce(function(a, b) { return a + b; }, 0) / mvs.length;
+      const varM = mvs.length > 1
+        ? mvs.reduce(function(acc, v) { return acc + (v - avg) * (v - avg); }, 0) / (mvs.length - 1)
+        : 0;
+      const sd = Math.sqrt(varM);
+      const p2p = Math.max.apply(null, mvs) - Math.min.apply(null, mvs);
+      return { texto: '±' + sd.toFixed(1) + ' mV', sub: 'Pico-pico: ' + p2p.toFixed(1) + ' mV' };
+    }
+
+    function labEvaluarUmbrales(valorActual, uni, usarMag) {
+      const badge = document.getElementById('labAlertBadge');
+      const kpiMag = document.getElementById('kpiMagnitud');
+      const kpiVolt = document.getElementById('kpiVoltaje');
+      const cardMag = kpiMag ? kpiMag.closest('.card, .kpi') : null;
+      const cardVolt = kpiVolt ? kpiVolt.closest('.card, .kpi') : null;
+      if (cardMag) cardMag.classList.remove('lab-kpi-alert');
+      if (cardVolt) cardVolt.classList.remove('lab-kpi-alert');
+
+      const tieneMin = (labUmbralMin !== null && isFinite(labUmbralMin));
+      const tieneMax = (labUmbralMax !== null && isFinite(labUmbralMax));
+      if (!tieneMin && !tieneMax) {
+        if (badge) { badge.className = 'lab-alert-badge'; badge.textContent = 'Sin umbrales configurados'; }
+        labDetenerAlarma();
+        return 'Sin umbrales configurados';
+      }
+      if (typeof valorActual !== 'number' || !isFinite(valorActual)) {
+        if (badge) { badge.className = 'lab-alert-badge'; badge.textContent = 'Esperando lectura numérica'; }
+        labDetenerAlarma();
+        return 'Esperando lectura numérica';
+      }
+
+      let estado = 'Normal';
+      let alerta = false;
+      if (tieneMax && valorActual > labUmbralMax) {
+        estado = 'Sobre máximo (' + valorActual.toFixed(2) + ' > ' + labUmbralMax + (uni ? ' ' + uni : '') + ')';
+        alerta = true;
+      } else if (tieneMin && valorActual < labUmbralMin) {
+        estado = 'Bajo mínimo (' + valorActual.toFixed(2) + ' < ' + labUmbralMin + (uni ? ' ' + uni : '') + ')';
+        alerta = true;
+      } else {
+        estado = 'Dentro de rango (' + valorActual.toFixed(2) + (uni ? ' ' + uni : '') + ')';
+      }
+
+      if (badge) {
+        badge.className = 'lab-alert-badge ' + (alerta ? 'danger' : 'ok');
+        badge.textContent = (alerta ? '⚠ ' : '✓ ') + estado;
+      }
+      if (alerta) {
+        const targetCard = usarMag ? cardMag : cardVolt;
+        if (targetCard) targetCard.classList.add('lab-kpi-alert');
+        if (labSonidoActivo) labIniciarAlarma();
+        else labDetenerAlarma();
+      } else {
+        labDetenerAlarma();
+      }
+      return estado;
+    }
+
+    function labRenderEtiquetas() {
+      const ul = document.getElementById('labTagsList');
+      if (!ul) return;
+      if (!labEtiquetas.length) {
+        ul.innerHTML = '<li style="color:#94a3b8;justify-content:center;">Sin marcas aún. Usa el botón para registrar hitos del experimento.</li>';
+        return;
+      }
+      ul.innerHTML = labEtiquetas.slice().reverse().map(function(ev, idxRev) {
+        const idxReal = labEtiquetas.length - 1 - idxRev;
+        return '<li>'
+          + '<div><strong>' + labEsc(ev.etiqueta) + '</strong> '
+          + '<span style="color:#94a3b8;">· ' + labEsc(ev.hora) + ' · ' + labEsc(ev.valor_txt) + '</span></div>'
+          + '<button type="button" class="lab-btn" style="padding:2px 7px;" onclick="labEliminarEtiqueta(' + idxReal + ')">×</button>'
+          + '</li>';
+      }).join('');
+    }
+
+    function labAgregarEtiqueta(textoPreset) {
+      const inp = document.getElementById('labTagInput');
+      const etiqueta = String(textoPreset !== undefined ? textoPreset : (inp ? inp.value : '')).trim();
+      if (!etiqueta) return;
+      const sa = (ultimoEstado && ultimoEstado.sensor_activo) ? ultimoEstado.sensor_activo : {};
+      const ahora = new Date();
+      const valMag = sa.valor_convertido_texto || '—';
+      const valV = (typeof sa.voltaje_v === 'number' && isFinite(sa.voltaje_v)) ? (sa.voltaje_v.toFixed(3) + ' V') : '—';
+      labEtiquetas.push({
+        iso: ahora.toISOString(),
+        hora: fmtHora(ahora.toISOString()),
+        etiqueta: etiqueta,
+        valor_txt: valMag !== '—' ? (valMag + ' (' + valV + ')') : valV,
+        voltaje_v: sa.voltaje_v,
+        magnitud_txt: valMag
+      });
+      if (inp && textoPreset === undefined) inp.value = '';
+      labRenderEtiquetas();
+    }
+    window.labAgregarEtiqueta = labAgregarEtiqueta;
+
+    function labEliminarEtiqueta(idx) {
+      if (idx >= 0 && idx < labEtiquetas.length) {
+        labEtiquetas.splice(idx, 1);
+        labRenderEtiquetas();
+      }
+    }
+    window.labEliminarEtiqueta = labEliminarEtiqueta;
+
+    function labActualizarPanel(saOrig, saFilt) {
+      const hist = (saFilt && saFilt.historial) ? saFilt.historial : [];
+      const tieneNumConv = hist.some(function(p) { return p.convertido_num !== null && p.convertido_num !== undefined && isFinite(p.convertido_num); });
+      const usarMag = (modoSerie === 'magnitud' && tieneNumConv);
+      const uni = usarMag ? (saOrig.unidad_salida || '') : 'V';
+      const dec = usarMag ? 2 : 3;
+      const serieNombre = usarMag
+        ? ((saOrig.magnitud || 'Magnitud física') + (uni ? ' (' + uni + ')' : ''))
+        : 'Voltaje ADC GPIO32 (V)';
+
+      const ctxPill = document.getElementById('labContextPill');
+      if (ctxPill) {
+        ctxPill.className = 'lab-context-pill' + (labPausado ? ' paused' : (usarMag ? '' : ' volt'));
+        ctxPill.textContent = (labPausado ? '⏸ PAUSADO · ' : '')
+          + 'Serie: ' + serieNombre
+          + ' · ' + labNombreVentana()
+          + ' · N=' + hist.length;
+      }
+
+      const umbLbl = document.getElementById('labUmbralSerieLbl');
+      if (umbLbl) {
+        umbLbl.textContent = 'Aplicado a la serie activa: ' + serieNombre;
+      }
+
+      const vals = hist.map(function(p) { return usarMag ? p.convertido_num : p.voltaje_v; })
+        .filter(function(v) { return typeof v === 'number' && isFinite(v); });
+
+      const hzInfo = labCalcularHz(hist);
+      const ruidoInfo = labCalcularRuidoADC(hist);
+      const tasaInfo = labCalcularTasa(hist, usarMag, uni);
+
+      let mediaTxt = '—', mediaSub = 'Sin muestras numéricas';
+      let modaInfo = (modoSerie === 'magnitud' && !tieneNumConv && hist.length)
+        ? labCalcularModaDiscreta(hist)
+        : labCalcularModa(vals, uni);
+      let stdTxt = '—', stdSub = 'Dispersión muestral';
+      let medTxt = '—', medSub = 'Percentil 50 (Q2)';
+      let minMaxTxt = '—', rangoSub = 'Rango: —';
+      let minTxt = '—', maxTxt = '—', rangoTxt = '—';
+
+      if (vals.length) {
+        const sum = vals.reduce(function(a, b) { return a + b; }, 0);
+        const avg = sum / vals.length;
+        const sorted = vals.slice().sort(function(a, b) { return a - b; });
+        const mid = Math.floor(sorted.length / 2);
+        const mediana = (sorted.length % 2 === 0) ? ((sorted[mid - 1] + sorted[mid]) / 2) : sorted[mid];
+        const minV = sorted[0];
+        const maxV = sorted[sorted.length - 1];
+        const rango = maxV - minV;
+        const varianza = vals.length > 1
+          ? vals.reduce(function(acc, v) { return acc + (v - avg) * (v - avg); }, 0) / (vals.length - 1)
+          : 0;
+        const sd = Math.sqrt(varianza);
+        const cv = Math.abs(avg) > 1e-6 ? ((sd / Math.abs(avg)) * 100) : null;
+
+        mediaTxt = avg.toFixed(dec) + (uni ? ' ' + uni : '');
+        mediaSub = 'Sobre ' + vals.length + ' muestras válidas';
+        stdTxt = '±' + sd.toFixed(dec) + (uni ? ' ' + uni : '');
+        stdSub = cv !== null ? ('CV: ' + cv.toFixed(1) + '% · s (N-1)') : 'Desviación muestral';
+        medTxt = mediana.toFixed(dec) + (uni ? ' ' + uni : '');
+        medSub = 'Mín: ' + minV.toFixed(dec) + ' | Máx: ' + maxV.toFixed(dec);
+        minTxt = minV.toFixed(dec) + (uni ? ' ' + uni : '');
+        maxTxt = maxV.toFixed(dec) + (uni ? ' ' + uni : '');
+        rangoTxt = rango.toFixed(dec) + (uni ? ' ' + uni : '');
+        minMaxTxt = minV.toFixed(dec) + ' / ' + maxV.toFixed(dec) + (uni ? ' ' + uni : '');
+        rangoSub = 'Rango (Máx−Mín): ' + rangoTxt;
+      }
+
+      const setTxt = function(id, t) { const el = document.getElementById(id); if (el) el.textContent = t; };
+      setTxt('labStatMedia', mediaTxt);
+      setTxt('labStatMediaSub', mediaSub);
+      setTxt('labStatModa', modaInfo.texto);
+      setTxt('labStatModaSub', modaInfo.sub);
+      setTxt('labStatStd', stdTxt);
+      setTxt('labStatStdSub', stdSub);
+      setTxt('labStatMediana', medTxt);
+      setTxt('labStatMedianaSub', medSub);
+      setTxt('labStatMinMax', minMaxTxt);
+      setTxt('labStatRangoSub', rangoSub);
+      setTxt('labStatTasa', tasaInfo.texto);
+      setTxt('labStatTasaSub', tasaInfo.sub);
+      setTxt('labStatHz', hzInfo.texto);
+      setTxt('labStatHzSub', hzInfo.sub);
+      setTxt('labStatRuido', ruidoInfo.texto);
+      setTxt('labStatRuidoSub', ruidoInfo.sub);
+
+      const ultimoVal = vals.length ? vals[vals.length - 1] : null;
+      const alertaEstado = labEvaluarUmbrales(ultimoVal, uni, usarMag);
+
+      labUltimoResumen = {
+        sensor: saOrig.referencia || 'Sin sensor confirmado',
+        sensor_id: saOrig.sensor_id || '',
+        magnitud: saOrig.magnitud || '',
+        unidad: uni,
+        serie_activa: serieNombre,
+        ventana_texto: labNombreVentana(),
+        ecuacion: saOrig.ecuacion || '',
+        alerta_estado: alertaEstado,
+        usar_mag: usarMag,
+        hist_filtrado: hist,
+        stats: {
+          n: vals.length,
+          media_txt: mediaTxt,
+          moda_txt: modaInfo.texto,
+          moda_sub: modaInfo.sub,
+          std_txt: stdTxt,
+          std_sub: stdSub,
+          mediana_txt: medTxt,
+          min_txt: minTxt,
+          max_txt: maxTxt,
+          rango_txt: rangoTxt,
+          tasa_txt: tasaInfo.texto,
+          tasa_sub: tasaInfo.sub,
+          hz_txt: hzInfo.texto,
+          hz_sub: hzInfo.sub,
+          ruido_mv_txt: ruidoInfo.texto,
+          ruido_mv_sub: ruidoInfo.sub
+        }
+      };
+
+      labRefrescarModalAbierto();
+    }
+
+    async function labAnalizarConIA() {
+      const btn = document.getElementById('btnLabAI');
+      const box = document.getElementById('labAiBox');
+      const meta = document.getElementById('labAiMeta');
+      if (!labUltimoResumen || !labUltimoResumen.stats || !labUltimoResumen.stats.n) {
+        if (box) box.textContent = 'No hay suficientes muestras en la ventana actual para interpretar la tendencia.';
+        return;
+      }
+      if (btn) { btn.disabled = true; btn.textContent = '⏳ Analizando con Mayrin...'; }
+      if (box) box.textContent = 'Consultando a Mayrin con las estadísticas y últimas muestras de la ventana activa...';
+      try {
+        const rec = (labUltimoResumen.hist_filtrado || []).slice(-12).map(function(p) {
+          return {
+            hora: fmtHora(p.fecha),
+            valor: labUltimoResumen.usar_mag ? p.convertido_num : p.voltaje_v
+          };
+        });
+        const r = await fetch('/api/dashboard/analizar', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            sensor: labUltimoResumen.sensor,
+            sensor_id: labUltimoResumen.sensor_id,
+            serie_activa: labUltimoResumen.serie_activa,
+            ventana_texto: labUltimoResumen.ventana_texto,
+            ecuacion: labUltimoResumen.ecuacion,
+            alerta_estado: labUltimoResumen.alerta_estado,
+            stats: labUltimoResumen.stats,
+            etiquetas: labEtiquetas.slice(-8),
+            muestras_recientes: rec
+          })
+        });
+        const data = await r.json();
+        const texto = (data && data.analisis) ? data.analisis : 'Sin respuesta del motor de análisis.';
+        const origen = (data && data.origen === 'ia') ? '✨ Mayrin IA (Gemini)' : 'Motor estadístico local';
+        const hora = fmtHora(new Date().toISOString());
+        labUltimoAnalisis = { texto: texto, origen: origen, hora: hora };
+        if (box) box.textContent = texto;
+        if (meta) meta.innerHTML = '<span>Origen: <strong>' + labEsc(origen) + '</strong></span><span>Actualizado: ' + labEsc(hora) + '</span>';
+      } catch (err) {
+        if (box) box.textContent = 'No se pudo completar el análisis: ' + String(err);
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '✨ Interpretar tendencia'; }
+      }
+    }
+    window.labAnalizarConIA = labAnalizarConIA;
+
+    function labGenerarReporteImprimible() {
+      const res = labUltimoResumen;
+      if (!res) { alert('Aún no hay datos cargados para generar el reporte.'); return; }
+      const st = res.stats || {};
+      const imgData = (typeof chartVivo !== 'undefined' && chartVivo && typeof chartVivo.toBase64Image === 'function')
+        ? chartVivo.toBase64Image() : '';
+      const eqEl = document.querySelector('#metaActivo .formula-math');
+      const eqHtml = eqEl ? eqEl.outerHTML : ('<code>' + labEsc(res.ecuacion || '—') + '</code>');
+      const fechaHoy = new Date().toLocaleString();
+
+      const tagsRows = labEtiquetas.length
+        ? labEtiquetas.map(function(e) {
+            return '<tr><td>' + labEsc(e.hora) + '</td><td>' + labEsc(e.etiqueta) + '</td><td>' + labEsc(e.valor_txt) + '</td></tr>';
+          }).join('')
+        : '<tr><td colspan="3" style="color:#64748b;text-align:center;">Sin etiquetas de experimento registradas</td></tr>';
+
+      const iaBloque = labUltimoAnalisis
+        ? ('<h3>Diagnóstico técnico (' + labEsc(labUltimoAnalisis.origen) + ' · ' + labEsc(labUltimoAnalisis.hora) + ')</h3>'
+          + '<div class="ia-box">' + labEsc(labUltimoAnalisis.texto) + '</div>')
+        : '';
+
+      const htmlDoc = '<!DOCTYPE html><html lang="es"><head><meta charset="utf-8" />'
+        + '<title>Reporte de Laboratorio — ' + labEsc(res.sensor) + '</title>'
+        + '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />'
+        + '<style>'
+        + 'body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#0f172a;margin:24px;line-height:1.45;}'
+        + 'h1{margin:0 0 4px;font-size:1.35rem;} h3{margin:18px 0 8px;font-size:1rem;border-bottom:1px solid #cbd5e1;padding-bottom:4px;}'
+        + '.meta{color:#475569;font-size:0.86rem;margin-bottom:14px;}'
+        + '.formula-box{background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:10px;text-align:center;margin:10px 0;}'
+        + '.chart-img{width:100%;max-height:290px;object-fit:contain;border:1px solid #cbd5e1;border-radius:8px;background:#0f172a;padding:6px;}'
+        + 'table{width:100%;border-collapse:collapse;font-size:0.86rem;margin-top:6px;}'
+        + 'th,td{border:1px solid #cbd5e1;padding:6px 8px;text-align:left;} th{background:#f1f5f9;}'
+        + '.ia-box{background:#f8fafc;border-left:4px solid #6366f1;padding:10px 12px;white-space:pre-line;font-size:0.88rem;}'
+        + '.no-print{margin-bottom:14px;} .btn-print{background:#0284c7;color:#fff;border:none;padding:8px 14px;border-radius:8px;cursor:pointer;font-weight:600;}'
+        + '@media print{.no-print{display:none;}}'
+        + '
+    .zoom-bar { display:inline-flex; align-items:center; gap:5px; flex-wrap:wrap; margin-left:8px; }
+    .zoom-btn { background:rgba(148,163,184,0.14); color:#e2e8f0; border:1px solid rgba(148,163,184,0.28); border-radius:7px; padding:3px 9px; font-size:0.78rem; font-weight:600; cursor:pointer; transition:all .15s; }
+    .zoom-btn:hover { background:rgba(56,189,248,0.22); border-color:#38bdf8; color:#fff; }
+    .zoom-btn.active { background:#0284c7; border-color:#38bdf8; color:#fff; }
+    .hist-collapsible { margin-bottom:18px; padding:0; overflow:hidden; }
+    .hist-collapsible > summary { list-style:none; cursor:pointer; padding:14px 18px; display:flex; align-items:center; justify-content:space-between; gap:12px; user-select:none; }
+    .hist-collapsible > summary::-webkit-details-marker { display:none; }
+    .hist-collapsible > summary:hover { background:rgba(56,189,248,0.06); }
+    .hist-chev { transition:transform .2s ease; display:inline-block; font-size:0.85rem; color:#94a3b8; }
+    .hist-collapsible[open] .hist-chev { transform:rotate(180deg); color:#38bdf8; }
+    .hist-body { padding:0 18px 18px 18px; border-top:1px solid rgba(148,163,184,0.15); }
+    .hist-toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin:14px 0 10px 0; }
+    .hist-filters { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:10px; font-size:0.82rem; color:#cbd5e1; }
+    .hist-filters select, .hist-filters input[type="datetime-local"] { background:#0f172a; color:#e2e8f0; border:1px solid rgba(148,163,184,0.3); border-radius:7px; padding:4px 8px; font-size:0.8rem; }
+    .hist-summary-txt { font-size:0.82rem; color:#94a3b8; margin-bottom:10px; }
+    .hist-chart-wrap { position:relative; height:290px; width:100%; }
+    .hist-empty { position:absolute; inset:0; display:none; align-items:center; justify-content:center; text-align:center; padding:18px; color:#94a3b8; background:rgba(15,23,42,0.72); border-radius:10px; font-size:0.88rem; }
+    .hist-empty.show { display:flex; }
+    .mayrin-toast-container { position:fixed; right:18px; bottom:20px; z-index:9999; display:flex; flex-direction:column; gap:10px; max-width:340px; pointer-events:none; }
+    .mayrin-toast { pointer-events:auto; background:rgba(15,23,42,0.96); border:1px solid rgba(56,189,248,0.45); border-left:4px solid #38bdf8; color:#f8fafc; padding:11px 14px; border-radius:10px; box-shadow:0 10px 28px rgba(0,0,0,0.45); font-size:0.84rem; line-height:1.35; animation:toastSlideIn .22s ease-out; transition:opacity .25s ease, transform .25s ease; }
+    .mayrin-toast.warn { border-color:rgba(245,158,11,0.55); border-left-color:#f59e0b; }
+    .mayrin-toast.ok { border-color:rgba(34,197,94,0.55); border-left-color:#22c55e; }
+    .mayrin-toast.err { border-color:rgba(239,68,68,0.6); border-left-color:#ef4444; }
+    .mayrin-toast.hide { opacity:0; transform:translateX(18px); }
+    @keyframes toastSlideIn { from { opacity:0; transform:translateX(22px); } to { opacity:1; transform:translateX(0); } }
+    .umbral-modo-sel { background:#0f172a; color:#e2e8f0; border:1px solid rgba(148,163,184,0.32); border-radius:7px; padding:4px 8px; font-size:0.8rem; }
+</style></head><body>'
+        + '<div class="no-print"><button class="btn-print" onclick="window.print()">Imprimir / Guardar como PDF</button></div>'
+        + '<h1>Reporte de Instrumentación — Mayrin</h1>'
+        + '<div class="meta"><strong>Sensor:</strong> ' + labEsc(res.sensor)
+        + (res.sensor_id ? ' (' + labEsc(res.sensor_id) + ')' : '')
+        + ' · <strong>Serie analizada:</strong> ' + labEsc(res.serie_activa)
+        + ' · <strong>Ventana:</strong> ' + labEsc(res.ventana_texto)
+        + ' · <strong>Generado:</strong> ' + labEsc(fechaHoy) + '</div>'
+        + '<h3>Modelo matemático aplicado</h3><div class="formula-box">' + eqHtml + '</div>'
+        + (imgData ? ('<h3>Gráfica de la sesión</h3><img class="chart-img" src="' + imgData + '" />') : '')
+        + '<h3>Estadística descriptiva y salud de la señal</h3>'
+        + '<table><thead><tr><th>Métrica</th><th>Valor</th><th>Detalle</th></tr></thead><tbody>'
+        + '<tr><td>Muestras válidas (N)</td><td>' + labEsc(st.n) + '</td><td>' + labEsc(res.serie_activa) + '</td></tr>'
+        + '<tr><td>Media</td><td>' + labEsc(st.media_txt) + '</td><td>Promedio aritmético</td></tr>'
+        + '<tr><td>Moda</td><td>' + labEsc(st.moda_txt) + '</td><td>' + labEsc(st.moda_sub || '') + '</td></tr>'
+        + '<tr><td>Desviación estándar (σ)</td><td>' + labEsc(st.std_txt) + '</td><td>' + labEsc(st.std_sub || '') + '</td></tr>'
+        + '<tr><td>Mediana (Q2)</td><td>' + labEsc(st.mediana_txt) + '</td><td>Percentil 50</td></tr>'
+        + '<tr><td>Mínimo / Máximo / Rango</td><td>' + labEsc(st.min_txt) + ' / ' + labEsc(st.max_txt) + '</td><td>Rango: ' + labEsc(st.rango_txt) + '</td></tr>'
+        + '<tr><td>Tasa de cambio</td><td>' + labEsc(st.tasa_txt) + '</td><td>' + labEsc(st.tasa_sub || '') + '</td></tr>'
+        + '<tr><td>Frecuencia de muestreo</td><td>' + labEsc(st.hz_txt) + '</td><td>' + labEsc(st.hz_sub || '') + '</td></tr>'
+        + '<tr><td>Ruido eléctrico ADC (GPIO32)</td><td>' + labEsc(st.ruido_mv_txt) + '</td><td>' + labEsc(st.ruido_mv_sub || '') + '</td></tr>'
+        + '<tr><td>Estado de umbrales</td><td colspan="2">' + labEsc(res.alerta_estado || 'Sin umbrales') + '</td></tr>'
+        + '</tbody></table>'
+        + '<h3>Etiquetas de experimento</h3>'
+        + '<table><thead><tr><th>Hora</th><th>Evento / Etiqueta</th><th>Lectura al marcar</th></tr></thead><tbody>' + tagsRows + '</tbody></table>'
+        + iaBloque
+        + '</body></html>';
+
+      const w = window.open('', '_blank');
+      if (!w) { alert('Permite ventanas emergentes para abrir el reporte imprimible.'); return; }
+      w.document.open();
+      w.document.write(htmlDoc);
+      w.document.close();
+    }
+    window.labGenerarReporteImprimible = labGenerarReporteImprimible;
+
+    function labExportarCSVEnriquecido() {
+      const res = labUltimoResumen;
+      if (!res) return;
+      const st = res.stats || {};
+      const hist = res.hist_filtrado || [];
+      const q = function(v) {
+        return LAB_Q + String(v === null || v === undefined ? '' : v).replace(/"/g, LAB_Q + LAB_Q) + LAB_Q;
+      };
+      const filas = [];
+      filas.push(['# Reporte Mayrin', res.sensor, res.sensor_id].map(q).join(','));
+      filas.push(['# Serie activa', res.serie_activa, 'Ventana', res.ventana_texto].map(q).join(','));
+      filas.push(['# Resumen', 'N=' + st.n, 'Media=' + st.media_txt, 'Moda=' + st.moda_txt, 'Std=' + st.std_txt, 'Mediana=' + st.mediana_txt, 'Min=' + st.min_txt, 'Max=' + st.max_txt, 'Hz=' + st.hz_txt, 'RuidoADC=' + st.ruido_mv_txt].map(q).join(','));
+      filas.push('');
+      filas.push(['fecha_iso', 'hora_local', 'voltaje_v', 'voltaje_mv', 'magnitud_num', 'magnitud_texto'].join(','));
+      hist.forEach(function(p) {
+        filas.push([
+          q(p.fecha || ''),
+          q(fmtHora(p.fecha)),
+          (p.voltaje_v !== null && p.voltaje_v !== undefined) ? p.voltaje_v : '',
+          (p.voltaje_mv !== null && p.voltaje_mv !== undefined) ? p.voltaje_mv : '',
+          (p.convertido_num !== null && p.convertido_num !== undefined) ? p.convertido_num : '',
+          q(p.convertido_texto || '')
+        ].join(','));
+      });
+      if (labEtiquetas.length) {
+        filas.push('');
+        filas.push(['# Etiquetas de experimento', 'hora', 'etiqueta', 'lectura'].map(q).join(','));
+        labEtiquetas.forEach(function(e) {
+          filas.push([q(e.iso), q(e.hora), q(e.etiqueta), q(e.valor_txt)].join(','));
+        });
+      }
+      const blob = new Blob([LAB_BOM + filas.join(LAB_NL)], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const slug = String(res.sensor || 'mayrin').replace(/[^a-zA-Z0-9_-]+/g, '_');
+      a.download = 'mayrin_' + slug + '_' + new Date().toISOString().slice(0, 19).replace(/:/g, '-') + '.csv';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
+    function labConstruirUI() {
+      const canvas = document.getElementById('graficaVivo');
+      if (!canvas || document.getElementById('labBelowChartRoot')) return;
+
+      const chartWrap = canvas.parentElement;
+      const chartCard = chartWrap ? chartWrap.parentElement : null;
+
+      if (chartCard) {
+        const bar = document.createElement('div');
+        bar.className = 'lab-toolbar';
+        bar.innerHTML = ''
+          + '<div class="lab-toolbar-group">'
+          + '  <label for="selLabVentana">Ventana:</label>'
+          + '  <select id="selLabVentana" class="lab-select">'
+          + '    <option value="todas">Toda la sesión (hoy)</option>'
+          + '    <option value="n20">Últimas 20 muestras</option>'
+          + '    <option value="n50">Últimas 50 muestras</option>'
+          + '    <option value="m2">Últimos 2 min</option>'
+          + '    <option value="m10">Últimos 10 min</option>'
+          + '    <option value="desde_limpia">Desde limpieza</option>'
+          + '  </select>'
+          + '  <button type="button" id="btnLabPausa" class="lab-btn">⏸ Pausar</button>'
+          + '  <button type="button" id="btnLabLimpiar" class="lab-btn" title="Reinicia la vista local sin borrar el historial en disco">Limpiar ventana</button>'
+          + '</div>'
+          + '<div class="lab-toolbar-group">'
+          + '  <button type="button" id="btnLabCSV" class="lab-btn">CSV Lab</button>'
+          + '  <button type="button" id="btnLabReporte" class="lab-btn primary">Reporte Lab</button>'
+          + '</div>';
+        chartCard.insertBefore(bar, chartWrap);
+
+        const below = document.createElement('div');
+        below.id = 'labBelowChartRoot';
+        below.className = 'lab-below-chart';
+        below.innerHTML = ''
+          + '<div class="lab-card-head">'
+          + '  <h3 class="lab-card-title">Estadística descriptiva y salud de la señal <span style="font-size:0.74rem;font-weight:400;color:#94a3b8;">(clic en cada bloque para ver explicación)</span></h3>'
+          + '  <span id="labContextPill" class="lab-context-pill">Serie: —</span>'
+          + '</div>'
+          + '<div class="lab-stats-grid">'
+          + '  <div class="lab-stat-box" data-stat-key="media" role="button" tabindex="0" title="Clic para ver explicación de la Media"><div class="lab-stat-lbl"><span>Media (x&#772;)</span><span class="lab-stat-info-ic">ⓘ</span></div><div class="lab-stat-val" id="labStatMedia">—</div><div class="lab-stat-sub" id="labStatMediaSub">—</div></div>'
+          + '  <div class="lab-stat-box" data-stat-key="moda" role="button" tabindex="0" title="Clic para ver explicación de la Moda"><div class="lab-stat-lbl"><span>Moda</span><span class="lab-stat-info-ic">ⓘ</span></div><div class="lab-stat-val" id="labStatModa">—</div><div class="lab-stat-sub" id="labStatModaSub">—</div></div>'
+          + '  <div class="lab-stat-box" data-stat-key="std" role="button" tabindex="0" title="Clic para ver explicación de la Desviación Estándar"><div class="lab-stat-lbl"><span>Desv. Estándar (σ)</span><span class="lab-stat-info-ic">ⓘ</span></div><div class="lab-stat-val" id="labStatStd">—</div><div class="lab-stat-sub" id="labStatStdSub">—</div></div>'
+          + '  <div class="lab-stat-box" data-stat-key="mediana" role="button" tabindex="0" title="Clic para ver explicación de la Mediana"><div class="lab-stat-lbl"><span>Mediana (Q2)</span><span class="lab-stat-info-ic">ⓘ</span></div><div class="lab-stat-val" id="labStatMediana">—</div><div class="lab-stat-sub" id="labStatMedianaSub">—</div></div>'
+          + '  <div class="lab-stat-box" data-stat-key="minmax" role="button" tabindex="0" title="Clic para ver explicación de Mín / Máx"><div class="lab-stat-lbl"><span>Mín / Máx</span><span class="lab-stat-info-ic">ⓘ</span></div><div class="lab-stat-val" id="labStatMinMax">—</div><div class="lab-stat-sub" id="labStatRangoSub">—</div></div>'
+          + '  <div class="lab-stat-box" data-stat-key="tasa" role="button" tabindex="0" title="Clic para ver explicación de la Tasa de cambio"><div class="lab-stat-lbl"><span>Tasa de cambio</span><span class="lab-stat-info-ic">ⓘ</span></div><div class="lab-stat-val" id="labStatTasa">—</div><div class="lab-stat-sub" id="labStatTasaSub">—</div></div>'
+          + '  <div class="lab-stat-box" data-stat-key="hz" role="button" tabindex="0" title="Clic para ver explicación del Muestreo MQTT"><div class="lab-stat-lbl"><span>Muestreo MQTT</span><span class="lab-stat-info-ic">ⓘ</span></div><div class="lab-stat-val" id="labStatHz">—</div><div class="lab-stat-sub" id="labStatHzSub">—</div></div>'
+          + '  <div class="lab-stat-box" data-stat-key="ruido" role="button" tabindex="0" title="Clic para ver explicación del Ruido ADC"><div class="lab-stat-lbl"><span>Ruido ADC (GPIO32)</span><span class="lab-stat-info-ic">ⓘ</span></div><div class="lab-stat-val" id="labStatRuido">—</div><div class="lab-stat-sub" id="labStatRuidoSub">—</div></div>'
+          + '</div>';
+        chartCard.appendChild(below);
+
+        below.querySelectorAll('.lab-stat-box[data-stat-key]').forEach(function(box) {
+          box.addEventListener('click', function() {
+            labAbrirModalStat(box.getAttribute('data-stat-key'));
+          });
+          box.addEventListener('keydown', function(e) {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              labAbrirModalStat(box.getAttribute('data-stat-key'));
+            }
+          });
+        });
+      }
+
+      if (!document.getElementById('labStatModal')) {
+        const modal = document.createElement('div');
+        modal.id = 'labStatModal';
+        modal.className = 'lab-modal-backdrop';
+        modal.innerHTML = ''
+          + '<div class="lab-modal-card" role="dialog" aria-modal="true" aria-labelledby="labModalTitle">'
+          + '  <div class="lab-modal-head">'
+          + '    <div>'
+          + '      <h3 id="labModalTitle" class="lab-modal-title">Métrica</h3>'
+          + '      <div id="labModalCtx" class="lab-modal-ctx">Serie activa</div>'
+          + '    </div>'
+          + '    <button type="button" id="btnLabModalClose" class="lab-modal-close" aria-label="Cerrar">×</button>'
+          + '  </div>'
+          + '  <div class="lab-modal-live">'
+          + '    <div>'
+          + '      <div style="font-size:0.72rem;text-transform:uppercase;color:#94a3b8;letter-spacing:0.04em;">Valor actual</div>'
+          + '      <div id="labModalVal" class="lab-modal-live-val">—</div>'
+          + '    </div>'
+          + '    <div style="text-align:right;">'
+          + '      <div style="font-size:0.72rem;text-transform:uppercase;color:#94a3b8;letter-spacing:0.04em;">Detalle en tarjeta</div>'
+          + '      <div id="labModalSub" class="lab-modal-live-sub">—</div>'
+          + '    </div>'
+          + '  </div>'
+          + '  <div class="lab-modal-sec">'
+          + '    <h4>¿Qué mide este bloque?</h4>'
+          + '    <p id="labModalQueEs"></p>'
+          + '    <div id="labModalFormula" class="lab-modal-formula"></div>'
+          + '  </div>'
+          + '  <div class="lab-modal-sec">'
+          + '    <h4>Qué significan el número y las letras pequeñas</h4>'
+          + '    <p id="labModalDetalle"></p>'
+          + '  </div>'
+          + '  <div class="lab-modal-sec" style="margin-bottom:0;">'
+          + '    <h4>Cómo interpretarlo en tu prueba</h4>'
+          + '    <p id="labModalInterp"></p>'
+          + '  </div>'
+          + '</div>';
+        document.body.appendChild(modal);
+
+        modal.addEventListener('click', function(e) {
+          if (e.target === modal) labCerrarModalStat();
+        });
+        const btnClose = document.getElementById('btnLabModalClose');
+        if (btnClose) btnClose.addEventListener('click', labCerrarModalStat);
+        document.addEventListener('keydown', function(e) {
+          if (e.key === 'Escape' && labModalStatKey) labCerrarModalStat();
+        });
+      }
+
+      if (!document.getElementById('labToolsRowRoot')) {
+        const row = document.createElement('div');
+        row.id = 'labToolsRowRoot';
+        row.className = 'lab-tools-row';
+        row.innerHTML = ''
+          + '<div class="lab-card">'
+          + '  <div class="lab-card-head">'
+          + '    <h3 class="lab-card-title">Umbrales y etiquetas de experimento</h3>'
+          + '    <span id="labAlertBadge" class="lab-alert-badge">Sin umbrales configurados</span>'
+          + '  </div>'
+          + '  <div style="font-size:0.76rem;color:#94a3b8;margin-bottom:8px;" id="labUmbralSerieLbl">Aplicado a la serie activa</div>'
+          + '  <div class="lab-row">'
+          + '    <input id="labInMin" class="lab-input" type="number" step="any" placeholder="Mín" style="width:92px;" />'
+          + '    <input id="labInMax" class="lab-input" type="number" step="any" placeholder="Máx" style="width:92px;" />'
+          + '    <button type="button" id="btnLabUmbralOk" class="lab-btn primary">Aplicar</button>'
+          + '    <button type="button" id="btnLabUmbralClr" class="lab-btn">Quitar</button>'
+          + '    <label id="lblLabSonido" class="lab-sound-lbl" title="Suena de forma continua mientras la lectura esté fuera del intervalo">'
+          + '      <input id="chkLabSonido" type="checkbox" /> Alarma sonora'
+          + '    </label>'
+          + '  </div>'
+          + '  <hr style="border:none;border-top:1px solid rgba(148,163,184,0.16);margin:10px 0;" />'
+          + '  <div class="lab-row">'
+          + '    <input id="labTagInput" class="lab-input" type="text" placeholder="Ej. Contacto con dedo, ventilador..." style="flex:1;min-width:160px;" />'
+          + '    <button type="button" id="btnLabTagAdd" class="lab-btn primary">+ Marcar</button>'
+          + '  </div>'
+          + '  <div class="lab-row" style="margin-bottom:6px;">'
+          + '    <span class="lab-chip" data-tag="Inicio">+ Inicio</span>'
+          + '    <span class="lab-chip" data-tag="Estímulo">+ Estímulo</span>'
+          + '    <span class="lab-chip" data-tag="Estabilización">+ Estabilización</span>'
+          + '    <span class="lab-chip" data-tag="Fin">+ Fin</span>'
+          + '  </div>'
+          + '  <ul id="labTagsList" class="lab-tags-list"></ul>'
+          + '</div>'
+          + '<div class="lab-card">'
+          + '  <div class="lab-card-head">'
+          + '    <h3 class="lab-card-title">Diagnóstico técnico con Mayrin</h3>'
+          + '    <button type="button" id="btnLabAI" class="lab-btn ai">✨ Interpretar tendencia</button>'
+          + '  </div>'
+          + '  <div id="labAiBox" class="lab-ai-box">Pulsa «Interpretar tendencia» cuando quieras que Mayrin analice la media, moda, desviación estándar, tasa de cambio y ruido eléctrico de la ventana activa. No consume cuota de IA hasta que lo solicites.</div>'
+          + '  <div id="labAiMeta" class="lab-ai-meta"><span>Modo bajo demanda</span><span>Sin consultas automáticas</span></div>'
+          + '</div>';
+
+        const mainGrid = chartCard ? chartCard.parentElement : null;
+        if (mainGrid && mainGrid.parentElement) {
+          mainGrid.parentElement.insertBefore(row, mainGrid.nextSibling);
+        } else {
+          document.body.appendChild(row);
+        }
+      }
+
+      document.querySelectorAll('#labToolsRowRoot .lab-chip').forEach(function(ch) {
+        ch.addEventListener('click', function() {
+          labAgregarEtiqueta(ch.getAttribute('data-tag') || '');
+        });
+      });
+
+      const selV = document.getElementById('selLabVentana');
+      if (selV) {
+        selV.addEventListener('change', function() {
+          labVentana = selV.value;
+          if (labVentana === 'desde_limpia' && !labCorteMs) labCorteMs = Date.now();
+          if (ultimoEstado && ultimoEstado.sensor_activo) renderGrafica(ultimoEstado.sensor_activo);
+        });
+      }
+
+      const btnPausa = document.getElementById('btnLabPausa');
+      if (btnPausa) {
+        btnPausa.addEventListener('click', function() {
+          labPausado = !labPausado;
+          btnPausa.textContent = labPausado ? '▶ Reanudar' : '⏸ Pausar';
+          btnPausa.classList.toggle('warn', labPausado);
+          if (!labPausado && labEstadoPendiente) {
+            const pend = labEstadoPendiente;
+            labEstadoPendiente = null;
+            renderEstado(pend);
+          } else if (ultimoEstado && ultimoEstado.sensor_activo) {
+            renderGrafica(ultimoEstado.sensor_activo);
+          }
+        });
+      }
+
+      const btnLimpiar = document.getElementById('btnLabLimpiar');
+      if (btnLimpiar) {
+        btnLimpiar.addEventListener('click', function() {
+          labCorteMs = Date.now();
+          labVentana = 'desde_limpia';
+          if (selV) selV.value = 'desde_limpia';
+          if (ultimoEstado && ultimoEstado.sensor_activo) renderGrafica(ultimoEstado.sensor_activo);
+        });
+      }
+
+      const btnCsv = document.getElementById('btnLabCSV');
+      if (btnCsv) btnCsv.addEventListener('click', labExportarCSVEnriquecido);
+
+      const btnRep = document.getElementById('btnLabReporte');
+      if (btnRep) btnRep.addEventListener('click', labGenerarReporteImprimible);
+
+      const btnUmbOk = document.getElementById('btnLabUmbralOk');
+      if (btnUmbOk) {
+        btnUmbOk.addEventListener('click', function() {
+          if (labSonidoActivo) labAsegurarAudio();
+          const vMin = document.getElementById('labInMin').value.trim();
+          const vMax = document.getElementById('labInMax').value.trim();
+          labUmbralMin = vMin === '' ? null : parseFloat(vMin);
+          labUmbralMax = vMax === '' ? null : parseFloat(vMax);
+          if (ultimoEstado && ultimoEstado.sensor_activo) renderGrafica(ultimoEstado.sensor_activo);
+        });
+      }
+
+      const btnUmbClr = document.getElementById('btnLabUmbralClr');
+      if (btnUmbClr) {
+        btnUmbClr.addEventListener('click', function() {
+          labUmbralMin = null;
+          labUmbralMax = null;
+          document.getElementById('labInMin').value = '';
+          document.getElementById('labInMax').value = '';
+          labDetenerAlarma();
+          if (ultimoEstado && ultimoEstado.sensor_activo) renderGrafica(ultimoEstado.sensor_activo);
+        });
+      }
+
+      const chkSonido = document.getElementById('chkLabSonido');
+      if (chkSonido) {
+        chkSonido.addEventListener('change', function() {
+          labSonidoActivo = !!chkSonido.checked;
+          if (labSonidoActivo) {
+            labAsegurarAudio();
+            if (ultimoEstado && ultimoEstado.sensor_activo) renderGrafica(ultimoEstado.sensor_activo);
+          } else {
+            labDetenerAlarma();
+          }
+        });
+      }
+
+      const btnTag = document.getElementById('btnLabTagAdd');
+      const inpTag = document.getElementById('labTagInput');
+      if (btnTag) btnTag.addEventListener('click', function() { labAgregarEtiqueta(); });
+      if (inpTag) {
+        inpTag.addEventListener('keydown', function(e) {
+          if (e.key === 'Enter') { e.preventDefault(); labAgregarEtiqueta(); }
+        });
+      }
+
+      const btnAi = document.getElementById('btnLabAI');
+      if (btnAi) btnAi.addEventListener('click', labAnalizarConIA);
+
+      window.addEventListener('beforeunload', labDetenerAlarma);
+      labRenderEtiquetas();
+    }
+
+    const _labOrigRenderGrafica = renderGrafica;
+    renderGrafica = function(sa) {
+      const saObj = sa || {};
+      const histFilt = labFiltrarHistorial(saObj.historial || []);
+      const saFilt = Object.assign({}, saObj, { historial: histFilt });
+      _labOrigRenderGrafica(saFilt);
+      labActualizarPanel(saObj, saFilt);
+    };
+
+    const _labOrigRenderEstado = renderEstado;
+    renderEstado = function(data) {
+      if (labPausado) {
+        labEstadoPendiente = data;
+        return;
+      }
+      _labOrigRenderEstado(data);
+    };
+
+    exportarCSV = labExportarCSVEnriquecido;
+    labConstruirUI();
+    /* MAYRIN_LAB_JS_END */
+      initChart();
     actualizar();
-    setInterval(actualizar, 2000);
-  </script>
+    programarRefresco();
+  
+  // =========================================================================
+  // MÓDULO INTEGRADO: ZOOM Q4 · HISTORIAL Q3 · TOAST Q5 · ALARMA CONSTANTE
+  // =========================================================================
+  (function () {
+    // --- A. Notificación visual emergente lateral (Q5) ---
+    window.mostrarToastMayrin = function (titulo, detalle, tipo, duracionMs) {
+      const cont = document.getElementById('mayrinToastContainer');
+      if (!cont) return;
+      const el = document.createElement('div');
+      el.className = 'mayrin-toast ' + (tipo || 'info');
+      el.innerHTML = `<div style="font-weight:700;margin-bottom:2px;">${escHtml(titulo)}</div>` +
+        (detalle ? `<div style="color:#cbd5e1;font-size:0.79rem;">${escHtml(detalle)}</div>` : '');
+      cont.appendChild(el);
+      const ttl = Math.max(2500, Number(duracionMs) || 4800);
+      setTimeout(() => {
+        el.classList.add('hide');
+        setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 280);
+      }, ttl);
+    };
+
+    // --- B. Alarma sonora constante a volumen medio (continuo Mín/Máx + digital 0/1) ---
+    let audioCtxAlarma = null;
+    let timerAlarmaConstante = null;
+    let pasoTonoAlarma = 0;
+    let estadoAlarmaActiva = false;
+    let ultimoMotivoAlarma = '';
+
+    function _inyectarControlModoUmbral() {
+      const inpMin = document.getElementById('umbralMin') || document.querySelector('input[placeholder*="Mín"], input[placeholder*="Min"]');
+      const inpMax = document.getElementById('umbralMax') || document.querySelector('input[placeholder*="Máx"], input[placeholder*="Max"]');
+      if (!inpMin || !inpMax || document.getElementById('mayrinModoUmbral')) return;
+
+      const wrap = document.createElement('span');
+      wrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;margin-right:6px;flex-wrap:wrap;';
+      wrap.innerHTML = `
+        <select id="mayrinModoUmbral" class="umbral-modo-sel" title="Tipo de umbral de alarma">
+          <option value="continuo">Rango (Mín / Máx)</option>
+          <option value="digital">Estado digital (0 / 1)</option>
+        </select>
+        <select id="mayrinEstadoDigitalAlerta" class="umbral-modo-sel" style="display:none;" title="Estado lógico que dispara la alarma">
+          <option value="1">Alertar en Estado 1 (Alto)</option>
+          <option value="0">Alertar en Estado 0 (Bajo)</option>
+        </select>
+        <input id="mayrinUmbralCorteDigital" type="number" step="0.05" value="1.65" title="Voltaje de corte para distinguir 0 y 1 (V)" style="display:none;width:72px;background:#0f172a;color:#e2e8f0;border:1px solid rgba(148,163,184,0.32);border-radius:7px;padding:4px 7px;font-size:0.8rem;" />
+      `;
+      inpMin.parentNode.insertBefore(wrap, inpMin);
+
+      const selModo = document.getElementById('mayrinModoUmbral');
+      const selDig = document.getElementById('mayrinEstadoDigitalAlerta');
+      const inpCorte = document.getElementById('mayrinUmbralCorteDigital');
+
+      function _actualizarVisibilidadModo() {
+        const esDig = selModo.value === 'digital';
+        inpMin.style.display = esDig ? 'none' : '';
+        inpMax.style.display = esDig ? 'none' : '';
+        selDig.style.display = esDig ? '' : 'none';
+        inpCorte.style.display = esDig ? '' : 'none';
+        if (esDig) {
+          // Rellenar valores de referencia para compatibilidad con botón Aplicar existente
+          const corte = parseFloat(inpCorte.value) || 1.65;
+          if (selDig.value === '1') {
+            inpMin.value = '0';
+            inpMax.value = String(corte);
+          } else {
+            inpMin.value = String(corte);
+            inpMax.value = '3.30';
+          }
+        }
+      }
+
+      selModo.addEventListener('change', _actualizarVisibilidadModo);
+      selDig.addEventListener('change', _actualizarVisibilidadModo);
+      inpCorte.addEventListener('change', _actualizarVisibilidadModo);
+    }
+
+    function _emitirPulsoAlarmaMedio() {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!audioCtxAlarma) audioCtxAlarma = new AudioCtx();
+        if (audioCtxAlarma.state === 'suspended') audioCtxAlarma.resume();
+
+        const now = audioCtxAlarma.currentTime;
+        const osc = audioCtxAlarma.createOscillator();
+        const gain = audioCtxAlarma.createGain();
+
+        // Alternancia suave de dos tonos audibles a volumen medio (gain 0.22)
+        const freq = (pasoTonoAlarma % 2 === 0) ? 880 : 660;
+        pasoTonoAlarma++;
+
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now);
+
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(0.22, now + 0.03);
+        gain.gain.setValueAtTime(0.22, now + 0.24);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.30);
+
+        osc.connect(gain);
+        gain.connect(audioCtxAlarma.destination);
+        osc.start(now);
+        osc.stop(now + 0.31);
+      } catch (e) {}
+    }
+
+    function _iniciarAlarmaConstante(motivo) {
+      ultimoMotivoAlarma = motivo || 'Fuera de umbral';
+      if (timerAlarmaConstante) return;
+      estadoAlarmaActiva = true;
+      _emitirPulsoAlarmaMedio();
+      timerAlarmaConstante = setInterval(_emitirPulsoAlarmaMedio, 450);
+      window.mostrarToastMayrin('🚨 Alarma de umbral activa', ultimoMotivoAlarma, 'err', 4500);
+    }
+
+    function _detenerAlarmaConstante() {
+      if (timerAlarmaConstante) {
+        clearInterval(timerAlarmaConstante);
+        timerAlarmaConstante = null;
+      }
+      if (estadoAlarmaActiva) {
+        estadoAlarmaActiva = false;
+        window.mostrarToastMayrin('✅ Señal en rango seguro', 'Alarma sonora detenida', 'ok', 3500);
+      }
+    }
+
+    function _evaluarAlarmaUmbral(sa) {
+      _inyectarControlModoUmbral();
+      const chkSonora = document.getElementById('chkAlarmaSonora') ||
+        Array.from(document.querySelectorAll('input[type="checkbox"]')).find(c =>
+          (c.parentElement && /alarma\\s*sonora/i.test(c.parentElement.textContent || ''))
+        );
+
+      if (!chkSonora || !chkSonora.checked) {
+        _detenerAlarmaConstante();
+        return;
+      }
+
+      // Si el sensor está desconectado, no disparar falsa alarma por voltaje de referencia
+      if (!sa || sa.presencia_fisica === false || sa.conectado === false || sa.grafica_congelada === true) {
+        _detenerAlarmaConstante();
+        return;
+      }
+
+      const selModo = document.getElementById('mayrinModoUmbral');
+      const modo = selModo ? selModo.value : 'continuo';
+      const vV = Number(sa.voltaje_v);
+      const convNum = (sa.valor_convertido_num !== null && sa.valor_convertido_num !== undefined)
+        ? Number(sa.valor_convertido_num)
+        : null;
+
+      if (modo === 'digital') {
+        const selDig = document.getElementById('mayrinEstadoDigitalAlerta');
+        const inpCorte = document.getElementById('mayrinUmbralCorteDigital');
+        const estadoAlerta = selDig ? Number(selDig.value) : 1;
+        const corteV = inpCorte ? (parseFloat(inpCorte.value) || 1.65) : 1.65;
+        let estadoActual = null;
+        if (convNum !== null && isFinite(convNum) && (convNum === 0 || convNum === 1)) {
+          estadoActual = convNum;
+        } else if (isFinite(vV)) {
+          estadoActual = (vV >= corteV) ? 1 : 0;
+        }
+        if (estadoActual !== null && estadoActual === estadoAlerta) {
+          _iniciarAlarmaConstante(`Estado digital = ${estadoActual} (${isFinite(vV) ? vV.toFixed(3) + ' V' : ''})`);
+        } else {
+          _detenerAlarmaConstante();
+        }
+        return;
+      }
+
+      // Modo continuo (Mín / Máx sobre la serie activa: Magnitud física o Voltaje)
+      const inpMin = document.getElementById('umbralMin') || document.querySelector('input[placeholder*="Mín"], input[placeholder*="Min"]');
+      const inpMax = document.getElementById('umbralMax') || document.querySelector('input[placeholder*="Máx"], input[placeholder*="Max"]');
+      const minVal = inpMin && inpMin.value !== '' ? parseFloat(inpMin.value) : NaN;
+      const maxVal = inpMax && inpMax.value !== '' ? parseFloat(inpMax.value) : NaN;
+      if (isNaN(minVal) && isNaN(maxVal)) {
+        _detenerAlarmaConstante();
+        return;
+      }
+
+      const usarMag = (modoSerie === 'magnitud' && convNum !== null && isFinite(convNum) && sa.confirmado_en_sesion !== false);
+      const valActual = usarMag ? convNum : vV;
+      const uni = usarMag ? (sa.unidad_salida || '') : 'V';
+
+      if (!isFinite(valActual)) {
+        _detenerAlarmaConstante();
+        return;
+      }
+      if (!isNaN(minVal) && valActual < minVal) {
+        _iniciarAlarmaConstante(`Valor ${valActual.toFixed(2)} ${uni} por debajo de Mín (${minVal} ${uni})`);
+      } else if (!isNaN(maxVal) && valActual > maxVal) {
+        _iniciarAlarmaConstante(`Valor ${valActual.toFixed(2)} ${uni} por encima de Máx (${maxVal} ${uni})`);
+      } else {
+        _detenerAlarmaConstante();
+      }
+    }
+
+    // Desbloquear AudioContext al primer clic del usuario en la página
+    document.addEventListener('click', function () {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx && !audioCtxAlarma) audioCtxAlarma = new AudioCtx();
+        if (audioCtxAlarma && audioCtxAlarma.state === 'suspended') audioCtxAlarma.resume();
+      } catch (e) {}
+    }, { once: false });
+
+    // --- C. Hook central de estado (Q1, Q2, Q5 y Alarma) ---
+    let prevPresenciaUi = null;
+    let prevSensorIdUi = null;
+
+    window._mayrinHookEstado = function (data, sa) {
+      sa = sa || {};
+      const pres = !!sa.presencia_fisica;
+      const sid = sa.sensor_id || '';
+      const ref = sa.referencia || 'No asignado';
+
+      // Toast lateral al conectar o desconectar sensor (Q5)
+      if (prevPresenciaUi !== null && prevPresenciaUi !== pres) {
+        if (pres) {
+          window.mostrarToastMayrin(
+            '🔌 Sensor conectado',
+            sid ? `${ref} (${sid})` : 'Señal detectada · Confirma en Telegram',
+            'ok',
+            4500
+          );
+        } else {
+          const ult = sa.ultimo_conectado || {};
+          const det = ult.hora ? `Última lectura: ${ult.convertido_texto || (ult.voltaje_v + ' V')} (${fmtHora(ult.hora)})` : 'Gráficas congeladas';
+          window.mostrarToastMayrin('⚠️ Sensor desconectado', det, 'warn', 5000);
+        }
+      } else if (pres && sid && prevSensorIdUi !== sid) {
+        window.mostrarToastMayrin('✅ Sensor confirmado', `${ref} (${sid})`, 'ok', 4200);
+      }
+      prevPresenciaUi = pres;
+      prevSensorIdUi = sid;
+
+      // Enriquecer tarjeta de sensor activo / último sensor conectado con hora y última lectura válida (Q5)
+      const ult = sa.ultimo_conectado || {};
+      const subKpiSensor = document.getElementById('kpiSensorSub') || document.querySelector('#kpiSensor + div');
+      if (subKpiSensor) {
+        const estDet = sa.estado_deteccion || (pres ? (sid ? 'Sensor confirmado' : 'Señal sin identificar') : 'Sin sensor');
+        if (!pres && ult && ult.hora) {
+          const valUlt = ult.convertido_texto ? `${ult.convertido_texto} (${ult.voltaje_v} V)` : `${ult.voltaje_v} V`;
+          subKpiSensor.textContent = `${estDet} · Último: ${ult.referencia || ult.sensor_id} · ${valUlt} (${fmtHora(ult.hora)})`;
+        } else if (pres && !sid) {
+          subKpiSensor.textContent = `${estDet} · Confirma modelo en Telegram`;
+        }
+      }
+
+      // Evaluar alarma sonora constante
+      _evaluarAlarmaUmbral(sa);
+    };
+
+    // --- D. Zoom estable en la gráfica principal (Q4) ---
+    function _getTimesVivo() {
+      const sa = window._vivoUltimoSa || (typeof ultimoEstado !== 'undefined' && ultimoEstado ? ultimoEstado.sensor_activo : null);
+      const hist = (sa && sa.historial) ? sa.historial : [];
+      const ts = hist.map(p => _parseMsDash(p.fecha)).filter(t => !isNaN(t));
+      return { sa, hist, ts };
+    }
+
+    window.zoomVivo = function (dir) {
+      const { sa, ts } = _getTimesVivo();
+      if (!sa || ts.length < 4) return;
+      const minT = ts[0], maxT = ts[ts.length - 1];
+      const totalSpan = Math.max(1000, maxT - minT);
+      let s = window._vivoZoom.activo ? window._vivoZoom.startMs : minT;
+      let e = window._vivoZoom.activo ? window._vivoZoom.endMs : maxT;
+      const curSpan = Math.max(2000, e - s);
+      const mid = (s + e) / 2;
+      const factor = dir > 0 ? 0.65 : 1.55;
+      let newSpan = curSpan * factor;
+      if (newSpan >= totalSpan * 0.98) {
+        window._vivoZoom = { activo: false, startMs: null, endMs: null };
+      } else {
+        newSpan = Math.max(3000, newSpan);
+        let ns = mid - newSpan / 2;
+        let ne = mid + newSpan / 2;
+        if (ns < minT) { ns = minT; ne = Math.min(maxT, minT + newSpan); }
+        if (ne > maxT) { ne = maxT; ns = Math.max(minT, maxT - newSpan); }
+        window._vivoZoom = { activo: true, startMs: ns, endMs: ne };
+      }
+      renderGrafica(sa);
+    };
+
+    window.panVivo = function (dir) {
+      const { sa, ts } = _getTimesVivo();
+      if (!sa || ts.length < 4 || !window._vivoZoom.activo) return;
+      const minT = ts[0], maxT = ts[ts.length - 1];
+      const span = Math.max(2000, window._vivoZoom.endMs - window._vivoZoom.startMs);
+      const step = span * 0.28 * (dir > 0 ? 1 : -1);
+      let ns = window._vivoZoom.startMs + step;
+      let ne = window._vivoZoom.endMs + step;
+      if (ns < minT) { ns = minT; ne = Math.min(maxT, minT + span); }
+      if (ne > maxT) { ne = maxT; ns = Math.max(minT, maxT - span); }
+      window._vivoZoom = { activo: true, startMs: ns, endMs: ne };
+      renderGrafica(sa);
+    };
+
+    window.resetZoomVivo = function () {
+      const { sa } = _getTimesVivo();
+      window._vivoZoom = { activo: false, startMs: null, endMs: null };
+      if (sa) renderGrafica(sa);
+    };
+
+    const canvasVivoEl = document.getElementById('graficaVivo');
+    if (canvasVivoEl) {
+      canvasVivoEl.addEventListener('wheel', function (ev) {
+        if (!ev.ctrlKey) return;
+        ev.preventDefault();
+        window.zoomVivo(ev.deltaY < 0 ? +1 : -1);
+      }, { passive: false });
+      canvasVivoEl.addEventListener('dblclick', function () {
+        window.resetZoomVivo();
+      });
+    }
+
+    // --- E. Historial de Gráficas Pasadas desplegable (Q3) ---
+    let chartHistPas = null;
+    let histPasData = null;
+    let histPasFiltrados = [];
+    let histPasSerie = 'magnitud';
+    let histPasRangoActual = 'todo';
+    let histPasStart = 0;
+    let histPasEnd = 0;
+    let histPasCargadoUnaVez = false;
+    let histPasSensoresFirma = '';
+
+    function _fmtFechaHoraCol(iso) {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return String(iso);
+      return d.toLocaleString('es-CO', {
+        timeZone: 'America/Bogota',
+        day: '2-digit', month: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+        hour12: true
+      });
+    }
+
+    function _fmtDur(seg) {
+      seg = Math.max(0, Number(seg) || 0);
+      if (seg < 60) return `${seg}s`;
+      const m = Math.floor(seg / 60), s = seg % 60;
+      if (m < 60) return `${m}m ${s}s`;
+      const h = Math.floor(m / 60);
+      return `${h}h ${m % 60}m`;
+    }
+
+    function _asegurarChartHistPas() {
+      if (chartHistPas || typeof Chart === 'undefined') return;
+      const el = document.getElementById('graficaHistPasado');
+      if (!el) return;
+      chartHistPas = new Chart(el.getContext('2d'), {
+        type: 'line',
+        data: {
+          labels: [],
+          datasets: [{
+            label: 'Historial',
+            data: [],
+            borderColor: '#22d3ee',
+            backgroundColor: 'rgba(34,211,238,0.14)',
+            fill: true,
+            tension: 0.2,
+            pointRadius: 2
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          animation: false,
+          plugins: { legend: { labels: { color: '#e5e7eb' } } },
+          scales: {
+            x: {
+              title: { display: true, text: 'Fecha / Hora (AM / PM)', color: '#cbd5e1', font: { size: 12, weight: '600' } },
+              ticks: { color: '#9ca3af', maxTicksLimit: 8 },
+              grid: { color: 'rgba(255,255,255,0.06)' }
+            },
+            y: {
+              title: { display: true, text: 'Magnitud física', color: '#cbd5e1', font: { size: 12, weight: '600' } },
+              ticks: { color: '#9ca3af' },
+              grid: { color: 'rgba(255,255,255,0.08)' }
+            }
+          }
+        }
+      });
+      el.addEventListener('wheel', function (ev) {
+        if (!ev.ctrlKey) return;
+        ev.preventDefault();
+        window.histPasZoom(ev.deltaY < 0 ? +1 : -1);
+      }, { passive: false });
+      el.addEventListener('dblclick', function () {
+        window.histPasResetZoom();
+      });
+    }
+
+    function _poblarSensoresHistPas() {
+      const sel = document.getElementById('histPasSensorSelect');
+      if (!sel || typeof ultimoEstado === 'undefined' || !ultimoEstado) return;
+      const lista = ultimoEstado.sensores_registrados || [];
+      const sa = ultimoEstado.sensor_activo || {};
+      const items = [];
+      const vistos = new Set();
+      if (sa.sensor_id) {
+        vistos.add(sa.sensor_id);
+        items.push({ id: sa.sensor_id, label: `${sa.referencia || sa.sensor_id} (${sa.sensor_id}) ★` });
+      }
+      for (const s of lista) {
+        const sid = s.sensor_id || '';
+        if (!sid || vistos.has(sid)) continue;
+        vistos.add(sid);
+        items.push({ id: sid, label: `${s.referencia || sid} (${sid})` });
+      }
+      const firma = items.map(x => x.id).join('|');
+      if (firma === histPasSensoresFirma && sel.options.length > 0) return;
+      const prevVal = sel.value;
+      histPasSensoresFirma = firma;
+      sel.innerHTML = items.length
+        ? items.map(it => `<option value="${escHtml(it.id)}">${escHtml(it.label)}</option>`).join('')
+        : '<option value="">Sin sensores registrados</option>';
+      if (prevVal && vistos.has(prevVal)) sel.value = prevVal;
+    }
+
+    function _pintarHistPas() {
+      _asegurarChartHistPas();
+      const emptyEl = document.getElementById('histPasEmpty');
+      const badgeZ = document.getElementById('badgeZoomHistPas');
+      if (!chartHistPas) return;
+      const total = histPasFiltrados.length;
+      if (!total) {
+        chartHistPas.data.labels = [];
+        chartHistPas.data.datasets[0].data = [];
+        chartHistPas.update();
+        if (emptyEl) emptyEl.classList.add('show');
+        if (badgeZ) badgeZ.textContent = 'Sin datos en el tramo';
+        return;
+      }
+      if (emptyEl) emptyEl.classList.remove('show');
+      const s = Math.max(0, Math.min(histPasStart, total - 1));
+      const e = Math.max(s + 1, Math.min(histPasEnd || total, total));
+      const slice = histPasFiltrados.slice(s, e);
+
+      const tieneMag = slice.some(p => p.convertido_num !== null && p.convertido_num !== undefined);
+      const usarMag = (histPasSerie === 'magnitud' && tieneMag);
+      const multiDia = (slice.length > 1) && (
+        new Date(slice[0].fecha).toDateString() !== new Date(slice[slice.length - 1].fecha).toDateString()
+      );
+      const labels = slice.map(p => multiDia ? _fmtFechaHoraCol(p.fecha) : fmtHora(p.fecha));
+      const vals = slice.map(p => usarMag ? p.convertido_num : p.voltaje_v);
+      const magNom = (histPasData && histPasData.magnitud) || 'Magnitud física';
+      const uniNom = (histPasData && histPasData.unidad_salida) || '';
+      const etiq = usarMag ? `${magNom} (${uniNom})` : 'Voltaje ADC (V)';
+
+      chartHistPas.data.labels = labels;
+      chartHistPas.data.datasets[0].label = etiq;
+      chartHistPas.data.datasets[0].data = vals;
+      chartHistPas.data.datasets[0].borderColor = usarMag ? '#22d3ee' : '#a78bfa';
+      chartHistPas.data.datasets[0].backgroundColor = usarMag ? 'rgba(34,211,238,0.14)' : 'rgba(167,139,250,0.14)';
+      chartHistPas.options.scales.y.title.text = etiq;
+      chartHistPas.options.scales.x.title.text = multiDia ? 'Fecha y Hora (AM / PM)' : 'Hora (AM / PM)';
+      chartHistPas.update();
+
+      if (badgeZ) {
+        badgeZ.textContent = (s === 0 && e === total)
+          ? `Vista completa (${total} pts)`
+          : `Zoom: pts ${s + 1}–${e} de ${total}`;
+      }
+    }
+
+    window.histPasRango = function (r) {
+      histPasRangoActual = r;
+      document.querySelectorAll('.hist-rango-btn').forEach(b => {
+        b.classList.toggle('active', b.getAttribute('data-rango') === r);
+      });
+      const d1 = document.getElementById('histPasDesde');
+      const d2 = document.getElementById('histPasHasta');
+      if (d1) d1.value = '';
+      if (d2) d2.value = '';
+      window.histPasCargar();
+    };
+
+    window.histPasAplicarFechas = function () {
+      histPasRangoActual = '';
+      document.querySelectorAll('.hist-rango-btn').forEach(b => b.classList.remove('active'));
+      window.histPasCargar();
+    };
+
+    window.histPasCargar = async function () {
+      _poblarSensoresHistPas();
+      const sel = document.getElementById('histPasSensorSelect');
+      const sid = sel ? sel.value : '';
+      const resEl = document.getElementById('histPasResumen');
+      if (!sid) {
+        histPasData = null;
+        histPasFiltrados = [];
+        if (resEl) resEl.textContent = 'No hay sensores registrados para consultar.';
+        _pintarHistPas();
+        return;
+      }
+      const params = new URLSearchParams();
+      const desde = (document.getElementById('histPasDesde') || {}).value || '';
+      const hasta = (document.getElementById('histPasHasta') || {}).value || '';
+      if (desde) params.set('desde', desde);
+      if (hasta) params.set('hasta', hasta);
+      if (!desde && !hasta && histPasRangoActual) params.set('rango', histPasRangoActual);
+
+      if (resEl) resEl.textContent = 'Cargando historial de sesiones...';
+      try {
+        const resp = await fetch(`/api/dashboard/sensor/${encodeURIComponent(sid)}/historial?${params.toString()}`, { cache: 'no-store' });
+        const d = await resp.json();
+        histPasData = d;
+        const sesSel = document.getElementById('histPasSesionSelect');
+        if (sesSel) {
+          const sesiones = d.sesiones || [];
+          let opts = `<option value="todas">Todas las sesiones (${sesiones.length})</option>`;
+          for (const s of sesiones) {
+            opts += `<option value="${s.sesion_id}">Sesión #${s.sesion_id} · ${_fmtFechaHoraCol(s.inicio)} (${s.muestras} pts · ${_fmtDur(s.duracion_seg)})</option>`;
+          }
+          sesSel.innerHTML = opts;
+        }
+        window.histPasAplicarSesion();
+      } catch (err) {
+        if (resEl) resEl.textContent = 'Error consultando el historial del sensor.';
+      }
+    };
+
+    window.histPasAplicarSesion = function () {
+      const pts = (histPasData && histPasData.puntos) ? histPasData.puntos : [];
+      const sesVal = (document.getElementById('histPasSesionSelect') || {}).value || 'todas';
+      histPasFiltrados = (sesVal === 'todas')
+        ? pts
+        : pts.filter(p => String(p.sesion_id) === String(sesVal));
+      histPasStart = 0;
+      histPasEnd = histPasFiltrados.length;
+      const resEl = document.getElementById('histPasResumen');
+      if (resEl && histPasData) {
+        const nSes = (histPasData.sesiones || []).length;
+        resEl.textContent = `${histPasData.referencia || histPasData.sensor_id} · ${histPasFiltrados.length} muestras mostradas · ${nSes} sesiones detectadas` + (histPasData.recortado ? ' (últimas 3500 muestras)' : '');
+      }
+      _pintarHistPas();
+    };
+
+    window.histPasCambiarSerie = function (nueva) {
+      histPasSerie = nueva;
+      const bM = document.getElementById('btnHistPasMag');
+      const bV = document.getElementById('btnHistPasVolt');
+      if (bM) bM.classList.toggle('active', nueva === 'magnitud');
+      if (bV) bV.classList.toggle('active', nueva === 'voltaje');
+      _pintarHistPas();
+    };
+
+    window.histPasZoom = function (dir) {
+      const total = histPasFiltrados.length;
+      if (total < 4) return;
+      const cur = Math.max(4, histPasEnd - histPasStart);
+      const mid = (histPasStart + histPasEnd) / 2;
+      let next = Math.round(cur * (dir > 0 ? 0.65 : 1.55));
+      if (next >= total) {
+        histPasStart = 0; histPasEnd = total;
+      } else {
+        next = Math.max(4, next);
+        histPasStart = Math.max(0, Math.round(mid - next / 2));
+        histPasEnd = Math.min(total, histPasStart + next);
+        if (histPasEnd - histPasStart < next) histPasStart = Math.max(0, histPasEnd - next);
+      }
+      _pintarHistPas();
+    };
+
+    window.histPasPan = function (dir) {
+      const total = histPasFiltrados.length;
+      const span = histPasEnd - histPasStart;
+      if (span >= total) return;
+      const step = Math.max(1, Math.round(span * 0.3)) * (dir > 0 ? 1 : -1);
+      let ns = histPasStart + step;
+      let ne = histPasEnd + step;
+      if (ns < 0) { ns = 0; ne = span; }
+      if (ne > total) { ne = total; ns = Math.max(0, total - span); }
+      histPasStart = ns; histPasEnd = ne;
+      _pintarHistPas();
+    };
+
+    window.histPasResetZoom = function () {
+      histPasStart = 0;
+      histPasEnd = histPasFiltrados.length;
+      _pintarHistPas();
+    };
+
+    window.histPasExportarCSV = function () {
+      if (!histPasFiltrados.length) return;
+      const slice = histPasFiltrados.slice(histPasStart, histPasEnd || histPasFiltrados.length);
+      const rows = ['fecha,sesion_id,voltaje_v,voltaje_mv,valor_convertido,texto_convertido'];
+      for (const p of slice) {
+        rows.push([
+          `"${String(p.fecha || '').replace(/"/g, '""')}"`,
+          p.sesion_id || '',
+          p.voltaje_v ?? '',
+          p.voltaje_mv ?? '',
+          p.convertido_num ?? '',
+          `"${String(p.convertido_texto || '').replace(/"/g, '""')}"`
+        ].join(','));
+      }
+      const blob = new Blob([rows.join('\\n')], { type: 'text/csv;charset=utf-8;' });
+      const a = document.createElement('a');
+      const sid = (histPasData && histPasData.sensor_id) || 'sensor';
+      a.href = URL.createObjectURL(blob);
+      a.download = `historial_${sid}_${Date.now()}.csv`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    };
+
+    const detEl = document.getElementById('secHistorialPasado');
+    if (detEl) {
+      detEl.addEventListener('toggle', function () {
+        const badgeEst = document.getElementById('badgeHistPasadoEstado');
+        if (detEl.open) {
+          if (badgeEst) badgeEst.textContent = 'Abierto';
+          _poblarSensoresHistPas();
+          if (!histPasCargadoUnaVez) {
+            histPasCargadoUnaVez = true;
+            window.histPasCargar();
+          } else {
+            _pintarHistPas();
+          }
+        } else {
+          if (badgeEst) badgeEst.textContent = 'Clic para desplegar';
+        }
+      });
+    }
+
+    setInterval(function () {
+      _poblarSensoresHistPas();
+      _inyectarControlModoUmbral();
+    }, 3000);
+  })();
+
+</script>
+  <div id="lightboxFoto" onclick="cerrarLightbox()"><img id="lightboxImg" alt="Imagen completa del sensor" /></div>
+
+  <div id="mayrinToastContainer" class="mayrin-toast-container" aria-live="polite"></div>
 </body>
 </html>
 """
-
-registrar_rutas_dashboard = montar_dashboard
