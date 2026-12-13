@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import tempfile
 import threading
@@ -259,7 +260,7 @@ class TelegramManager:
         self._set_lecturas_mqtt_recientes = set()
 
         self._cargar_fichas()
-        self._restaurar_modelo_experimental_desde_fichas()
+        pass  # [MAYRIN_INICIO_NO_ASIGNADO] Inicio limpio en No asignado hasta confirmar en Telegram
 
         # SensorManager puede notificar a Telegram cuando llegan lecturas MQTT.
         # El vínculo se establece aquí, sin trasladar la lógica de telemetría.
@@ -1890,20 +1891,197 @@ class TelegramManager:
                 "¿Deseas revisarlo ahora? No puedo asumir qué sensor es solo por la señal eléctrica. Dime:\n"
             ]
 
-        if isinstance(ultimo_previo, dict) and ultimo_previo.get("referencia"):
-            ref_prev = html.escape(str(ultimo_previo["referencia"]))
+        puede_mismo, ref_prev_raw = self._sensor_previo_reutilizable(ultimo_previo)
+        with self.lock:
+            flujo_creado = self.flujos_confirmacion_sensor.get(usuario_id)
+            if isinstance(flujo_creado, dict):
+                flujo_creado["permite_mismo"] = puede_mismo
+                flujo_creado["ref_previa"] = ref_prev_raw
+
+        if puede_mismo:
+            ref_prev = html.escape(ref_prev_raw)
             opciones_texto.extend([
                 f"• Responde <b>mismo</b> si es el mismo sensor anterior (<b>{ref_prev}</b>).",
                 "• Responde <b>registrado</b> si ya está registrado (te pediré su nombre o referencia para revisar su datasheet y habilitar tiempo real).",
-                "• Responde <b>nuevo</b> (o <b>identificar</b>) si es un sensor nuevo para registrarlo/identificarlo mediante preguntas, datasheet y lecturas."
+                "• Responde <b>nuevo</b> (o <b>identificar</b>) si es un sensor nuevo para registrarlo/identificarlo mediante preguntas, datasheet y lecturas.",
+                "• Responde <b>no</b> si prefieres dejar la revisión pendiente por ahora.",
+                "\nTambién puedes decírmelo con tus propias palabras."
             ])
         else:
             opciones_texto.extend([
                 "• Responde <b>registrado</b> si ya está registrado (te pediré su nombre o referencia para revisar su datasheet y habilitar tiempo real).",
-                "• Responde <b>nuevo</b> (o <b>identificar</b>) si es un sensor nuevo para registrarlo/identificarlo mediante preguntas, datasheet y lecturas."
+                "• Responde <b>nuevo</b> (o <b>identificar</b>) si es un sensor nuevo para registrarlo/identificarlo mediante preguntas, datasheet y lecturas.",
+                "• Responde <b>no</b> si prefieres dejar la revisión pendiente por ahora.",
+                "\nTambién puedes decírmelo con tus propias palabras."
             ])
 
         return "\n".join(opciones_texto)
+
+    def _sensor_previo_reutilizable(self, ultimo_previo):
+        """Valida con una sola regla si existe un sensor previo reutilizable."""
+        if not isinstance(ultimo_previo, dict):
+            return False, ""
+        ref = str(ultimo_previo.get("referencia") or "").strip()
+        sensor_id = str(ultimo_previo.get("sensor_id") or "").strip()
+        identificador = self._obtener_identificador_sensores()
+        if (
+            not ref
+            or not sensor_id
+            or identificador is None
+            or not self._identificacion_fisica_confirmada(sensor_id)
+        ):
+            return False, ""
+        return True, ref
+
+    def _clasificar_decision_sensor_local(self, mensaje):
+        """
+        Clasifica variantes claras (mismo, registrado, nuevo, no) de forma local
+        para ahorrar cuota de Gemini. Devuelve None si requiere interpretación IA.
+        """
+        norm = self._normalizar(mensaje or "")
+        if not norm:
+            return "desconocido"
+
+        alfanum = re.sub(r"[^a-z0-9]", "", norm)
+        if norm != "1" and len(alfanum) < 2:
+            return "desconocido"
+
+        palabras_clave_tipo = (
+            "mismo", "misma", "anterior", "registrad", "rejistrad", "regitrad",
+            "guardad", "conocid", "existent", "nuevo", "nuebo", "nuvo",
+            "identific", "identifik", "opcion 1", "registrar", "otro",
+            "distint", "diferent"
+        )
+
+        # Negativa pura para dejar pendiente (solo si no se refiere al tipo de sensor)
+        if not any(k in norm for k in palabras_clave_tipo):
+            if (
+                self._es_negativa_revisar_sensor(norm)
+                or norm in {
+                    "no", "nop", "nope", "nel", "luego", "despues",
+                    "mas tarde", "ahorita no", "ahora no", "pendiente",
+                    "dejar pendiente", "dejalo pendiente", "omitir",
+                    "cancelar", "no gracias", "mejor luego", "mejor despues"
+                }
+            ):
+                return "no"
+
+        tiene_negacion = bool(
+            re.search(r"\b(no|ni|nunca|tampoco|distint[oa]|diferente|otr[oa])\b", norm)
+        )
+        tiene_duda_multiple = bool(
+            re.search(r"\b(o|no se|ni idea|cual)\b", norm)
+        )
+
+        coincidencias = set()
+
+        # 1) Mismo sensor anterior
+        if not tiene_negacion and re.search(
+            r"\b(mism[oa]s?|anterior|el de antes|la de antes|de hace rato|"
+            r"hace ratito|el que estaba|el que conecte|el que tenia|"
+            r"el que quite|sigue siendo)\b",
+            norm,
+        ):
+            coincidencias.add("mismo")
+        elif re.search(
+            r"\bno lo cambie\b|\bno cambie el sensor\b|\bno cambie nada\b",
+            norm,
+        ):
+            coincidencias.add("mismo")
+
+        # 2) Sensor ya registrado
+        if not tiene_negacion and re.search(
+            r"\b(registrad\w*|rejistrad\w*|regitrad\w*|guardad\w*|conocid\w*|"
+            r"existent\w*|en memoria|en tus registros|en la lista|"
+            r"ya existe|ya lo tengo|ya lo registre)\b",
+            norm,
+        ):
+            coincidencias.add("registrado")
+
+        # 3) Sensor nuevo / identificar
+        if (
+            re.search(
+                r"\b(nuev[oa]s?|nueb[oa]s?|nuv[oa]s?|identific\w*|identifik\w*|"
+                r"opcion 1|desde cero|desde el principio|primera vez|"
+                r"preguntas|registrar|registrarlo|registrarla)\b",
+                norm,
+            )
+            and not re.search(
+                r"\bno es nuev[oa]\b|\bno es nueb[oa]\b|\bno quiero identificar",
+                norm,
+            )
+        ) or norm == "1" or re.search(
+            r"\bno (esta|tengo|lo tengo|lo he) registrad\w*|"
+            r"\bnunca lo registre\b|\bno esta guardad\w*",
+            norm,
+        ):
+            coincidencias.add("nuevo")
+
+        if len(coincidencias) == 1 and not tiene_duda_multiple:
+            return next(iter(coincidencias))
+
+        return None
+
+    def _clasificar_decision_sensor_ia(self, mensaje, puede_mismo=False, ref_previa=""):
+        """Usa Gemini para comprender respuestas en lenguaje natural sobre el sensor conectado."""
+        texto = str(mensaje or "").strip()
+        if not texto:
+            return "desconocido"
+
+        if not callable(getattr(self.ai_manager, "generar_contenido", None)):
+            return "desconocido"
+
+        contexto_mismo = (
+            f"Hay un sensor físico anterior confirmado ({ref_previa}), así que la opción 'mismo' SÍ existe."
+            if puede_mismo
+            else "NO hay un sensor anterior confirmado disponible."
+        )
+
+        prompt = (
+            "Eres el clasificador de intención de Mayrin (asistente de sensores).\n"
+            "Se detectó un sensor conectado y se le preguntó al usuario cómo proceder.\n"
+            f"CONTEXTO: {contexto_mismo}\n"
+            f"MENSAJE DEL USUARIO: {texto}\n\n"
+            "Clasifica el mensaje en UNA sola etiqueta:\n"
+            "- 'mismo': indica o supone que es el mismo sensor físico de antes, hace rato, el anterior o que no lo cambió (ej. 'creo que es el mismo', 'el mismo de antes', 'el que acabo de desconectar').\n"
+            "- 'registrado': indica que ya está registrado, guardado, en memoria, en la lista o ya lo han usado/registrado antes (aunque tenga faltas de ortografía).\n"
+            "- 'nuevo': indica que es nuevo, desconocido, no está registrado, quiere identificarlo desde cero o elige opción 1 (aunque tenga faltas de ortografía como 'nuebo').\n"
+            "- 'no': no quiere revisarlo ahora, prefiere dejarlo pendiente, cancelar o verlo más tarde.\n"
+            "- 'desconocido': texto sin relación, al azar, saludo, pregunta aparte, 'no sé', o frase que no define cuál acción tomar (ej. solo 'no es el mismo' sin aclarar si es registrado o nuevo).\n\n"
+            "Responde ÚNICAMENTE con un JSON válido:\n"
+            '{"intencion": "mismo|registrado|nuevo|no|desconocido", "confianza": "alta|media|baja"}'
+        )
+
+        try:
+            respuesta = self.ai_manager.generar_contenido(
+                contenidos=prompt,
+                temperatura=0.0,
+                respuesta_json=True,
+            )
+            crudo = (getattr(respuesta, "text", "") or "").strip()
+            crudo = re.sub(r"^```(?:json)?\s*|\s*```$", "", crudo, flags=re.IGNORECASE).strip()
+            datos = json.loads(crudo)
+            if isinstance(datos, dict):
+                intencion = self._normalizar(str(datos.get("intencion") or ""))
+                confianza = self._normalizar(str(datos.get("confianza") or "alta"))
+                if (
+                    intencion in {"mismo", "registrado", "nuevo", "no"}
+                    and confianza in {"alta", "media"}
+                ):
+                    return intencion
+        except Exception as exc:
+            tipo_err = self._clasificar_error_gemini(exc)
+            if tipo_err in {"cuota", "saturado"}:
+                self.logger.warning(
+                    "Gemini no disponible (%s) clasificando decisión de sensor conectado.",
+                    tipo_err,
+                )
+            else:
+                self.logger.exception(
+                    "Error clasificando decisión de sensor conectado con Gemini."
+                )
+
+        return "desconocido"
 
     def _normalizar_unidad_electrica(self, valor, unidad_origen, unidad_destino):
         """Convierte entre V, mV y uV de forma determinista."""
@@ -5545,77 +5723,51 @@ class TelegramManager:
         # ------------------------------------------
         if etapa == "esperando_tipo_sensor_conectado":
 
-            if self._es_negativa_revisar_sensor(normalizado):
+            puede_mismo_flujo, ref_prev_flujo = self._sensor_previo_reutilizable(
+                flujo.get("ultimo_previo")
+            )
+            if not flujo.get("permite_mismo", True):
+                puede_mismo_flujo = False
+
+            intencion_conn = self._clasificar_decision_sensor_local(mensaje)
+            if intencion_conn is None:
+                intencion_conn = await asyncio.to_thread(
+                    self._clasificar_decision_sensor_ia,
+                    mensaje,
+                    puede_mismo_flujo,
+                    ref_prev_flujo,
+                )
+
+            if intencion_conn == "no":
                 with self.lock:
                     self.flujos_confirmacion_sensor.pop(usuario_id, None)
                     self.usuarios_aviso_sensor_conectado.add(usuario_id)
 
                 await self._responder_telegram(
                     update,
-                    "Entendido, lo dejamos pendiente por ahora.\n\n"
-                    "• Puedes volver a revisarlo desde la opción <b>8</b>.\n"
-                    "• Escribe <b>menú</b> para regresar al menú principal.",
+                    "Sale, lo dejamos pendiente por ahorita.\n\n"
+                    "• Cuando quieras retomarlo, entra a la opción <b>8</b>.\n"
+                    "• Escribe <b>menú</b> para volver al menú principal.",
                     parse_mode=ParseMode.HTML
                 )
                 return True
 
-            respuestas_mismo = {
-                "mismo", "el mismo", "mismo sensor",
-                "anterior", "el anterior", "es el mismo",
-                "es el mismo sensor", "el que estaba conectado",
-                "el que conecte antes", "el que conecté antes",
-                "el de antes", "sigue siendo el mismo",
-                "no lo cambie", "no lo cambié"
-            }
-
-            respuestas_registrado = {
-                "registrado", "ya registrado",
-                "esta registrado", "está registrado",
-                "ya esta registrado", "ya está registrado",
-                "conocido", "existente",
-                "lo tengo guardado", "ya lo registre",
-                "ya lo registré"
-            }
-
-            respuestas_nuevo = {
-                "nuevo", "identificar", "opcion 1",
-                "opción 1", "1", "sensor nuevo",
-                "preguntas", "registrar",
-                "es nuevo", "quiero identificarlo"
-            }
-
-            es_mismo = (
-                normalizado in respuestas_mismo
-                or any(
-                    frase in normalizado
-                    for frase in (
-                        "mismo sensor",
-                        "sensor anterior",
-                        "el que conecte antes",
-                        "el que conecté antes"
-                    )
-                )
-            )
-
-            es_registrado = normalizado in respuestas_registrado
-            es_nuevo_identificar = normalizado in respuestas_nuevo
+            es_mismo = (intencion_conn == "mismo")
+            es_registrado = (intencion_conn == "registrado")
+            es_nuevo_identificar = (intencion_conn == "nuevo")
 
             if es_mismo:
                 ultimo = flujo.get("ultimo_previo")
                 sensor_id = str((ultimo or {}).get("sensor_id") or "").strip()
                 identificador = self._obtener_identificador_sensores()
-                if (
-                    not isinstance(ultimo, dict)
-                    or not sensor_id
-                    or identificador is None
-                    or not self._identificacion_fisica_confirmada(sensor_id)
-                ):
+                if not puede_mismo_flujo:
                     await self._responder_telegram(
                         update,
-                        "No puedo reutilizar el sensor anterior: no tengo un ID físico "
-                        "con confirmación explícita vigente. La señal del canal y el GPIO "
-                        "no sustituyen esa identidad. Indica si es un sensor <b>registrado</b> "
-                        "o si debemos <b>identificarlo</b>.",
+                        "Te entendí que es el mismo de antes, pero ahorita no tengo un sensor "
+                        "anterior con identidad física confirmada para reutilizarlo (la señal "
+                        "del canal y el GPIO no sustituyen esa identidad).\n\n"
+                        "Dime si ya está <b>registrado</b>, si es <b>nuevo</b> para identificarlo "
+                        "o responde <b>no</b> para dejarlo pendiente.",
                         parse_mode=ParseMode.HTML
                     )
                     return True
@@ -5923,14 +6075,36 @@ class TelegramManager:
                         sesion["datos_conexion_candidato"] = datos_conexion_candidato
                 return True
 
+            texto_err = (mensaje or "").strip()
+            if len(texto_err) > 80:
+                texto_err = texto_err[:80] + "…"
+            msg_html = html.escape(texto_err) if texto_err else "eso"
+
+            intro_mayrin = random.choice([
+                f"Mmm, parece que te confundiste un poquito al decir «{msg_html}»… no pasa nada, suele pasar.",
+                f"No alcancé a cachar qué opción querías con «{msg_html}», pero sin problema.",
+                f"Me quedé pensando con «{msg_html}»… parece que se te fue un detallito al escribirlo.",
+            ])
+
+            lineas_reintento = [
+                f"{intro_mayrin}\n",
+                "Solo dime cómo quieres que procedamos con el sensor conectado:\n",
+            ]
+            if puede_mismo_flujo:
+                lineas_reintento.append(
+                    f"• <b>mismo:</b> es el mismo sensor físico de hace rato (<b>{html.escape(ref_prev_flujo)}</b>)."
+                )
+            lineas_reintento.extend([
+                "• <b>registrado:</b> ya existe en mis registros.",
+                "• <b>nuevo:</b> lo identificamos desde el principio.",
+                "• <b>no:</b> dejamos la revisión pendiente por ahorita.",
+                "\nPuedes escribir una de esas opciones o explicármelo con tus propias palabras.",
+            ])
+
             await self._responder_telegram(
                 update,
-                "Necesito saber cómo proceder con el sensor conectado:\n\n"
-                "• <b>mismo:</b> es el mismo sensor físico anterior.\n"
-                "• <b>registrado:</b> ya existe en los registros de Mayrin.\n"
-                "• <b>nuevo:</b> debemos identificarlo desde el principio.\n"
-                "• <b>no:</b> dejar la revisión pendiente.\n\n"
-                "También puedes explicarlo con tus propias palabras."
+                "\n".join(lineas_reintento),
+                parse_mode=ParseMode.HTML,
             )
             return True
 
