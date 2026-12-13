@@ -302,15 +302,29 @@ def registrar_rutas_dashboard(
 
             tf = str((mc or {}).get("tipo_funcion") or (mc or {}).get("tipo") or "").strip().lower()
             es_bin = (
-                tf in ("umbral_binario", "binario", "digital", "comparador")
-                or uni_s.lower() in ("estado", "binario", "logico", "lógico")
-                or any(k in mag_s.lower() for k in ("obstáculo", "obstaculo", "detección", "deteccion", "presencia", "binari", "digital"))
-                or any(k in ref_s.lower() for k in ("fc-51", "fc51", "hc-sr501", "ky-033", "ky-003", "sw-420"))
+                tf in ("umbral_binario", "binario", "digital", "comparador", "discreto", "logico", "lógico", "conmutacion", "interruptor")
+                or uni_s.lower() in ("estado", "binario", "logico", "lógico", "bool", "booleano", "on/off", "alto/bajo")
+                or any(k in mag_s.lower() for k in (
+                    "obstáculo", "obstaculo", "detección", "deteccion", "presencia", "movimiento",
+                    "binari", "digital", "proximidad", "flanco", "vibración", "vibracion",
+                    "inclinación", "inclinacion", "contacto", "lluvia", "sonido", "llama", "hall", "pulso"
+                ))
+                or any(k in ref_s.lower() for k in (
+                    "fc-51", "fc51", "hc-sr501", "hcsr501", "pir", "ky-033", "ky033", "ky-032", "ky032",
+                    "ky-003", "ky003", "ky-021", "ky021", "ky-024", "ky024", "ky-025", "ky025",
+                    "ky-031", "ky031", "ky-036", "ky036", "ky-037", "ky037", "ky-038", "ky038",
+                    "ky-020", "ky020", "ky-010", "ky010", "sw-420", "sw420", "sw-18010", "reed", "hall"
+                ))
             )
             es_temp = (
                 tf == "steinhart_hart"
-                or "temp" in mag_s.lower()
-                or any(k in ref_s.lower() for k in ("ky-028", "ky028", "ky-013", "ky013", "ntc", "termistor"))
+                or (
+                    tf not in ("lineal", "polinomica", "exponencial", "logaritmica", "por_tramos", "tabla", "compuesta")
+                    and (
+                        ("temp" in mag_s.lower() and not any(k in ref_s.lower() for k in ("lm35", "tmp36", "dht", "ds18b20")))
+                        or any(k in ref_s.lower() for k in ("ky-028", "ky028", "ky-013", "ky013", "ntc", "termistor"))
+                    )
+                )
             )
 
             if es_bin and not tf:
@@ -1258,9 +1272,15 @@ def registrar_rutas_dashboard(
             perfil_item=activo.get("perfil_tecnico") if confirmado_en_sesion else None,
             modelo_extra=activo.get("modelo_conversion") if confirmado_en_sesion else None,
         )
-        activo_conv = dict(activo) if confirmado_en_sesion else {}
-        if confirmado_en_sesion and not _modelo_tiene_datos(activo_conv.get("modelo_conversion")) and _modelo_tiene_datos(info_activa_pre.get("modelo")):
-            activo_conv["modelo_conversion"] = info_activa_pre["modelo"]
+        puede_convertir = bool(confirmado_en_sesion or experimental)
+        activo_conv = dict(activo) if puede_convertir else {}
+        if puede_convertir:
+            if not activo_conv.get("referencia") and info_activa_pre.get("referencia"):
+                activo_conv["referencia"] = info_activa_pre["referencia"]
+            if not activo_conv.get("sensor_id") and sensor_id_activo:
+                activo_conv["sensor_id"] = sensor_id_activo
+            if not _modelo_tiene_datos(activo_conv.get("modelo_conversion")) and _modelo_tiene_datos(info_activa_pre.get("modelo")):
+                activo_conv["modelo_conversion"] = info_activa_pre["modelo"]
             if not activo_conv.get("unidad_salida") and info_activa_pre.get("unidad_salida"):
                 activo_conv["unidad_salida"] = info_activa_pre["unidad_salida"]
             if not activo_conv.get("magnitud") and info_activa_pre.get("magnitud"):
@@ -1268,7 +1288,7 @@ def registrar_rutas_dashboard(
 
         tipo_func_vivo = ""
         es_binario_vivo = False
-        if presencia_real and confirmado_en_sesion:
+        if presencia_real and puede_convertir:
             conv_num, conv_texto, conv_ok, tipo_func_vivo, es_binario_vivo, uni_vivo_res = _clasificar_y_convertir_universal(
                 activo_conv, raw_val, raw_uni, voltaje_v
             )
@@ -1319,7 +1339,7 @@ def registrar_rutas_dashboard(
                         if ts_inicio_sesion > 0 and dt_h.timestamp() < ts_inicio_sesion:
                             continue
                         max_ts_persistido = max(max_ts_persistido, dt_h.timestamp())
-                    h_cnum, h_ctxt, _ = _obtener_modelo_y_conversion(activo_conv, h.get("valor"), h.get("unidad"))
+                    h_cnum, h_ctxt, _, _, _, _ = _clasificar_y_convertir_universal(activo_conv, h.get("valor"), h.get("unidad"), hv_v)
                     historial_activo.append({
                         "fecha": f_h,
                         "voltaje_v": hv_v,
@@ -1347,8 +1367,8 @@ def registrar_rutas_dashboard(
                 pv_v, pv_mv = _normalizar_voltaje(p.get("valor"), p.get("unidad"))
                 if pv_v is None:
                     continue
-                if confirmado_en_sesion:
-                    p_cnum, p_ctxt, _ = _obtener_modelo_y_conversion(activo_conv, p.get("valor"), p.get("unidad"))
+                if puede_convertir:
+                    p_cnum, p_ctxt, _, _, _, _ = _clasificar_y_convertir_universal(activo_conv, p.get("valor"), p.get("unidad"), pv_v)
                 else:
                     p_cnum, p_ctxt = (None, "")
                 fechas_vistas.add(f_p)
@@ -1366,9 +1386,15 @@ def registrar_rutas_dashboard(
                 if not f_bp or f_bp not in fechas_vistas:
                     fechas_vistas.add(f_bp)
                     p_copy = copy.deepcopy(bp)
-                    if not confirmado_en_sesion:
+                    if not puede_convertir:
                         p_copy["convertido_num"] = None
                         p_copy["convertido_texto"] = ""
+                    elif p_copy.get("convertido_num") is None and p_copy.get("voltaje_v") is not None:
+                        b_cnum, b_ctxt, _, _, _, _ = _clasificar_y_convertir_universal(
+                            activo_conv, p_copy.get("voltaje_v"), "V", p_copy.get("voltaje_v")
+                        )
+                        p_copy["convertido_num"] = b_cnum
+                        p_copy["convertido_texto"] = b_ctxt
                     historial_activo.append(p_copy)
             ultimo_conectado_snapshot = copy.deepcopy(estado_sesion_dash.get("ultimo_conectado_info") or {})
 
@@ -1463,7 +1489,12 @@ def registrar_rutas_dashboard(
             except Exception:
                 logger.exception("Error listando catálogo de sensores para dashboard.")
 
-        modo = "verificado" if verificado else ("experimental" if experimental else "en_espera")
+        ficha_valida = bool(presencia_real and (confirmado_en_sesion or experimental))
+        modo = (
+            "verificado"
+            if (verificado and presencia_real)
+            else ("experimental" if (experimental and presencia_real) else "en_espera")
+        )
 
         return JSONResponse({
             "timestamp_utc": ahora_utc,
@@ -1473,32 +1504,33 @@ def registrar_rutas_dashboard(
             "canales": estados_canales,
             "sensor_activo": {
                 "modo": modo,
-                "verificado": bool(confirmado_en_sesion),
-                "experimental": experimental,
+                "verificado": bool(confirmado_en_sesion and presencia_real),
+                "experimental": bool(experimental and presencia_real),
                 "conectado": bool(presencia_real),
                 "presencia_fisica": bool(presencia_real),
                 "grafica_congelada": bool(grafica_congelada),
-                "confirmado_en_sesion": bool(confirmado_en_sesion),
+                "confirmado_en_sesion": bool(confirmado_en_sesion and presencia_real),
                 "estado_deteccion": estado_deteccion_texto,
                 "ultimo_conectado": ultimo_conectado_snapshot,
-                "sensor_id": sensor_id_activo if confirmado_en_sesion else "",
-                "referencia": ref_activa or info_activa.get("referencia") or "Sin sensor confirmado",
-                "magnitud": str(activo.get("magnitud") or info_activa["magnitud"] or "Magnitud no definida"),
-                "unidad_salida": str(activo.get("unidad_salida") or info_activa["unidad_salida"] or ""),
+                "sensor_id": sensor_id_activo if ficha_valida else "",
+                "referencia": (ref_activa or info_activa.get("referencia") or "No asignado") if ficha_valida else "No asignado",
+                "magnitud": (str(activo.get("magnitud") or info_activa["magnitud"] or "No asignada")) if ficha_valida else "No asignada",
+                "unidad_salida": (str(activo_conv.get("unidad_salida") or activo.get("unidad_salida") or info_activa["unidad_salida"] or "No asignada")) if ficha_valida else "No asignada",
+                "es_binario": bool(es_binario_vivo and ficha_valida),
                 "pin": str(activo.get("canal_id") or activo.get("pin") or "GPIO32"),
-                "formula_tipo": info_activa["formula_tipo"],
-                "ecuacion": info_activa["ecuacion"],
-                "rango_salida": info_activa["rango_salida"],
+                "formula_tipo": (info_activa["formula_tipo"] or tipo_func_vivo or "No asignada") if ficha_valida else "No asignada",
+                "ecuacion": info_activa["ecuacion"] if ficha_valida else "",
+                "rango_salida": info_activa["rango_salida"] if ficha_valida else "",
                 "origen_lectura": origen_lectura,
                 "valor_raw": _a_float_seguro(raw_val),
                 "unidad_raw": raw_uni,
                 "voltaje_v": voltaje_v,
                 "voltaje_mv": voltaje_mv,
-                "valor_convertido_num": conv_num,
-                "valor_convertido_texto": conv_texto,
-                "conversion_ok": conv_ok,
+                "valor_convertido_num": conv_num if ficha_valida else None,
+                "valor_convertido_texto": conv_texto if ficha_valida else "",
+                "conversion_ok": bool(conv_ok and ficha_valida),
                 "fecha_lectura": fecha_lectura,
-                "foto_url": f"/api/dashboard/foto/{foto_activo_nombre}" if foto_activo_nombre else "",
+                "foto_url": (f"/api/dashboard/foto/{foto_activo_nombre}" if foto_activo_nombre else "") if ficha_valida else "",
                 "historial": historial_activo,
             },
             "sensores_registrados": sensores_catalogo,
